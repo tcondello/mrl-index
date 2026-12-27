@@ -17,6 +17,7 @@ pub mod eden;
 pub mod embed;
 pub mod encoder;
 pub mod engine;
+pub(crate) mod file_io;
 #[cfg(feature = "embed-gemma")]
 pub mod gemma_embed;
 pub mod geometry;

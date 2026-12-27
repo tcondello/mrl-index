@@ -115,9 +115,9 @@ impl SegmentReader {
         match residency {
             SlabResidency::RamLocked | SlabResidency::MmapWillneed => {
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
-                #[cfg(unix)]
                 {
                     // Advise willneed when residency asks or when explicitly prefaulting.
+                    #[cfg(unix)]
                     if matches!(residency, SlabResidency::MmapWillneed) || prefault_pax {
                         let _ = mmap.advise(memmap2::Advice::WillNeed);
                     }
@@ -131,10 +131,6 @@ impl SegmentReader {
                         }
                         std::hint::black_box(acc);
                     }
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = prefault_pax;
                 }
                 if matches!(residency, SlabResidency::RamLocked) {
                     // Materialise into process heap (mlock alternative without privileges).

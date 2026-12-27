@@ -15,7 +15,9 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use half::f16;
-use memmap2::{Advice, Mmap, MmapOptions, UncheckedAdvice};
+#[cfg(unix)]
+use memmap2::{Advice, UncheckedAdvice};
+use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -483,6 +485,7 @@ impl Stage2Store {
     }
 
     pub fn advise_random(&self) {
+        #[cfg(unix)]
         if let Stage2Backing::Mmap(mmap) = &self.backing {
             let _ = mmap.advise(Advice::Random);
         }
@@ -682,6 +685,7 @@ impl Stage2Store {
                 if io_mode == Stage2IoMode::MmapPrefault {
                     prefault_mmap(&mmap)?;
                 } else {
+                    #[cfg(unix)]
                     let _ = mmap.advise(Advice::Random);
                 }
                 Stage2Backing::Mmap(mmap)
@@ -699,41 +703,32 @@ impl Stage2Store {
     }
 
     /// Drop Stage-2 pages from the page cache (cold-start benches).
+    ///
+    /// Returns [`std::io::ErrorKind::Unsupported`] on non-Unix platforms.
     pub fn drop_page_cache(&self) -> std::io::Result<()> {
         match &self.backing {
             Stage2Backing::Mmap(mmap) => {
-                // SAFETY: MADV_DONTNEED is supported on Linux; pages may be discarded.
-                let _ = unsafe { mmap.unchecked_advise(UncheckedAdvice::DontNeed) };
+                #[cfg(unix)]
+                {
+                    // SAFETY: MADV_DONTNEED is supported on Linux; pages may be discarded.
+                    let _ = unsafe { mmap.unchecked_advise(UncheckedAdvice::DontNeed) };
+                }
+                #[cfg(not(unix))]
+                let _ = mmap;
                 // Also advise via a fresh fd for kernel page-cache eviction.
                 Self::drop_page_cache_path(&self.path)?;
                 Ok(())
             }
-            Stage2Backing::File(file) => {
-                #[cfg(unix)]
-                {
-                    fadvise_dontneed(file)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = file;
-                }
-                Ok(())
-            }
+            Stage2Backing::File(file) => fadvise_dontneed(file),
         }
     }
 
     /// Also drop via a fresh fd (useful after mmap-backed open).
+    ///
+    /// Returns [`std::io::ErrorKind::Unsupported`] on non-Unix platforms.
     pub fn drop_page_cache_path(path: impl AsRef<Path>) -> std::io::Result<()> {
         let file = File::open(path)?;
-        #[cfg(unix)]
-        {
-            fadvise_dontneed(&file)?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-        }
-        Ok(())
+        fadvise_dontneed(&file)
     }
 
     #[inline]
@@ -825,7 +820,7 @@ impl Stage2Store {
                 Ok(self.score_bytes(query, &mmap[start..start + self.meta.bytes_per_vec], 0.0))
             }
             Stage2Backing::File(file) => {
-                use std::os::unix::fs::FileExt;
+                use crate::file_io::FileExt;
                 let mut buf = vec![0u8; self.meta.bytes_per_vec];
                 file.read_exact_at(&mut buf, self.row_offset(row))?;
                 Ok(self.score_bytes(query, &buf, 0.0))
@@ -1379,6 +1374,7 @@ fn read_meta_from_file(file: &File, file_bytes: u64) -> std::io::Result<Stage2Me
 }
 
 fn prefault_mmap(mmap: &Mmap) -> std::io::Result<()> {
+    #[cfg(unix)]
     let _ = mmap.advise(Advice::WillNeed);
     // Force first-touch so cold query path does not pay page faults.
     let mut acc = 0u64;
@@ -1393,6 +1389,7 @@ fn prefault_mmap(mmap: &Mmap) -> std::io::Result<()> {
         acc = acc.wrapping_add(*bytes.last().unwrap() as u64);
     }
     std::hint::black_box(acc);
+    #[cfg(unix)]
     let _ = mmap.advise(Advice::Random);
     Ok(())
 }
@@ -1413,6 +1410,14 @@ fn fadvise_dontneed(file: &File) -> std::io::Result<()> {
 fn fadvise_dontneed(_file: &File) -> std::io::Result<()> {
     // macOS / BSD do not export posix_fadvise(2).
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn fadvise_dontneed(_file: &File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "dropping Stage-2 pages from the page cache is only supported on Unix",
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1678,7 +1683,7 @@ fn score_pread_spans<F>(
 where
     F: Fn(&[u8], f32) -> f32 + Sync,
 {
-    use std::os::unix::fs::FileExt;
+    use crate::file_io::FileExt;
     if spans.is_empty() {
         return Ok(Vec::new());
     }
@@ -2052,11 +2057,7 @@ impl Stage2Fp16Store {
     }
 
     pub fn drop_page_cache(&self) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            fadvise_dontneed(&self.file)?;
-        }
-        Ok(())
+        fadvise_dontneed(&self.file)
     }
 
     /// Score `ids` via sorted-ID parallel `pread` against raw `f16` rows and return top-`k`.
@@ -2066,7 +2067,7 @@ impl Stage2Fp16Store {
         ids: &[usize],
         k: usize,
     ) -> std::io::Result<Vec<(usize, f32)>> {
-        use std::os::unix::fs::FileExt;
+        use crate::file_io::FileExt;
         let k = k.min(ids.len()).max(1);
         let bpv = self.bytes_per_vec;
         let dims = self.dims;
