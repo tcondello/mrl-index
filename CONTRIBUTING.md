@@ -32,4 +32,4 @@ VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path pyt
 1. Branch off latest `main` (`git checkout -b <type>/<topic> main`).
 2. Keep `src/` dataset-agnostic and preserve on-disk format compatibility (`PaxBlock64` v2, `rotation.f32`, `stage2.bin`, `FSST`, `delta.wal`).
 3. Never commit datasets, indexes, or large binary artifacts (`bench_data/`, `bench_indexes/`, `bench_results/`, `.f16bin`, `.f32bin`, `.pt`).
-4. Ensure all CI checks (`Rust Linux` and `Python bindings`) pass before requesting review.
+4. Ensure all CI checks (`Rust Linux`, `Rust macOS ARM64`, `Rust Windows`, `Rust MSRV`, dependency audit, and `Python bindings`) pass before requesting review.

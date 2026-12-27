@@ -1541,6 +1541,7 @@ impl BlockSlab {
             bytemuck::cast_slice_mut::<PaxBlock64, u8>(&mut blocks).copy_from_slice(&mmap);
             return Ok(Self::Owned(blocks));
         }
+        #[cfg(unix)]
         match residency {
             SlabResidency::RamLocked | SlabResidency::MmapWillneed => {
                 let _ = mmap.advise(memmap2::Advice::WillNeed);
@@ -1549,6 +1550,8 @@ impl BlockSlab {
                 let _ = mmap.advise(memmap2::Advice::Random);
             }
         }
+        #[cfg(not(unix))]
+        let _ = residency;
         Ok(Self::MmapCopy { mmap, len: n })
     }
 }

@@ -28,6 +28,7 @@ pub mod embed;
 pub mod encoder;
 #[doc(hidden)]
 pub mod engine;
+pub(crate) mod file_io;
 #[cfg(feature = "embed-gemma")]
 pub mod gemma_embed;
 #[doc(hidden)]
