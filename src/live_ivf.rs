@@ -74,11 +74,15 @@ impl LiveIvfIndex {
         let stage2 = if config.stage2_rerank {
             let p = dir.join("stage2.bin");
             if p.exists() {
-                Some(Stage2Store::open_with_mode(
+                let s2 = Stage2Store::open_with_mode(
                     p,
                     config.stage2_io_mode,
                     config.stage2_auto_mmap_bytes,
-                )?)
+                )?;
+                if config.page_cache_bypass {
+                    s2.enable_nocache()?;
+                }
+                Some(s2)
             } else {
                 None
             }

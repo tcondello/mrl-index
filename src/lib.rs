@@ -11,6 +11,8 @@
 pub mod block;
 pub mod builder;
 pub mod config;
+#[cfg(feature = "crypto")]
+pub mod crypto;
 pub mod db;
 pub mod delta;
 pub mod eden;
@@ -20,6 +22,7 @@ pub mod engine;
 #[cfg(feature = "embed-gemma")]
 pub mod gemma_embed;
 pub mod geometry;
+pub mod io_advise;
 pub mod ivf;
 pub mod live_ivf;
 pub mod lowprec;
@@ -39,6 +42,10 @@ pub use builder::{BuildFromFilesOpts, BuiltIndex, IndexBuilder, StreamDtype, Tex
 pub use config::{
     EngineConfig, MidCodec, PassageCompression, PrefixCodec, ScanConfig, SlabResidency,
     Stage2IoMode, StrataDepth,
+};
+#[cfg(feature = "crypto")]
+pub use crypto::{
+    CryptoContext, CryptoError, EncryptedPageFile, FileKind, MasterKey, SignedManifest,
 };
 pub use db::{
     ConcurrentMrlDatabase, DbError, EmbedInput, MrlDatabase, SearchHit, SearchOpts, SearchResult,

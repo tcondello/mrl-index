@@ -286,6 +286,11 @@ pub struct EngineConfig {
     /// default `false` uses buffered `flush()` for sub-ms live insert latency).
     #[serde(default)]
     pub wal_sync_all: bool,
+    /// When `true`, apply OS page-cache bypass (`F_NOCACHE` on macOS, page-aligned `fdatasync` +
+    /// `POSIX_FADV_DONTNEED` on Linux) on cold `Stage2` stores so large NVMe reads/writes do not
+    /// evict hot `PaxBlock64` or `ivf.json` pages on memory-constrained hosts. Default: `false`.
+    #[serde(default)]
+    pub page_cache_bypass: bool,
 }
 
 fn default_passages_zstd_dict_bytes() -> usize {
@@ -371,6 +376,7 @@ impl Default for EngineConfig {
             omeans_nlist_threshold: default_omeans_nlist_threshold(),
             omeans_probe_cells: default_omeans_probe_cells(),
             wal_sync_all: false,
+            page_cache_bypass: false,
         }
     }
 }

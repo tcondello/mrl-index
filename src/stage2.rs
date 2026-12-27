@@ -488,6 +488,24 @@ impl Stage2Store {
         }
     }
 
+    /// Enable OS page-cache bypass (`F_NOCACHE` on macOS) on the underlying file descriptor
+    /// when backed by a `File` (`ParallelPread` / `IoUring`).
+    pub fn enable_nocache(&self) -> std::io::Result<()> {
+        if let Stage2Backing::File(file) = &self.backing {
+            crate::io_advise::enable_nocache(file)?;
+        }
+        Ok(())
+    }
+
+    /// Flush dirty writeback pages (`fdatasync`) and evict this Stage-2 file from the Linux OS
+    /// page cache (`POSIX_FADV_DONTNEED`). No-op for non-Linux or mmap-backed stores.
+    pub fn drop_page_cache_synced(&self) -> std::io::Result<()> {
+        if let Stage2Backing::File(file) = &self.backing {
+            crate::io_advise::drop_page_cache(file, 0, 0, true)?;
+        }
+        Ok(())
+    }
+
     /// Build contiguous Stage-2 file from fp32 rows (corpus-row order).
     pub fn build_from_f32<'a, F>(
         path: impl AsRef<Path>,
