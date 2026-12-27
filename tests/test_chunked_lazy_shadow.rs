@@ -1,3 +1,4 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;

@@ -676,7 +676,10 @@ impl Stage2Store {
         let backing = match io_mode {
             Stage2IoMode::ParallelPread | Stage2IoMode::IoUring => Stage2Backing::File(file),
             Stage2IoMode::Mmap | Stage2IoMode::MmapPrefault => {
-                // SAFETY: file is not mutated while mapped; we only read.
+                // SAFETY: The file is mapped read-only after its header and length have been
+                // validated. The only writer through this store is `append_rows`, which takes
+                // `&mut self` and replaces the mapping afterwards; other users must likewise
+                // leave the underlying file unmodified and untruncated while it is mapped.
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
                 drop(file);
                 if io_mode == Stage2IoMode::MmapPrefault {
@@ -702,7 +705,10 @@ impl Stage2Store {
     pub fn drop_page_cache(&self) -> std::io::Result<()> {
         match &self.backing {
             Stage2Backing::Mmap(mmap) => {
-                // SAFETY: MADV_DONTNEED is supported on Linux; pages may be discarded.
+                // SAFETY: This is a read-only shared file mapping created by `MmapOptions::map`.
+                // Discarding its pages does not unmap the address range, and subsequent accesses
+                // reload the same bytes from the underlying file, which is assumed immutable
+                // while mapped.
                 let _ = unsafe { mmap.unchecked_advise(UncheckedAdvice::DontNeed) };
                 // Also advise via a fresh fd for kernel page-cache eviction.
                 Self::drop_page_cache_path(&self.path)?;
@@ -984,14 +990,23 @@ impl Stage2Store {
                 {
                     let mut sq = worker.ring.submission();
                     for (slot, &(id, _)) in wave.iter().enumerate() {
+                        // SAFETY: `worker.bufs` was resized to at least `n_wave * bpv` bytes,
+                        // and `slot < n_wave`, so `slot * bpv` is within the buffer or, for a
+                        // zero-length read, at most its end. The buffer is not resized after
+                        // `base_ptr` is taken until the wave completes.
                         let ptr = unsafe { base_ptr.add(slot * bpv) };
                         let off = self.row_offset(id);
                         let sqe = io_uring::opcode::Read::new(fd, ptr, bpv as u32)
                             .offset(off)
                             .build()
                             .user_data(slot as u64);
-                        // SAFETY: `worker.bufs` is not mutated or accessed until all `n_wave`
-                        // CQEs are reaped by `reap_all_cqes` below, and `file` outlives this call.
+                        // SAFETY: Each read targets a disjoint `bpv`-byte slot within
+                        // `worker.bufs`, and `bpv` is at most 16384 bytes plus padding as
+                        // validated by `read_meta_from_file`, so it fits in `u32`. The buffer is
+                        // neither resized nor accessed until `reap_all_cqes` collects every
+                        // completion, and `file` remains open throughout this call. On an error
+                        // with outstanding reads, `iouring_with_worker` drops the ring before
+                        // freeing the buffer.
                         unsafe {
                             sq.push(&sqe)
                                 .expect("io_uring submission queue has capacity >= WAVE");
@@ -1059,15 +1074,22 @@ impl Stage2Store {
             {
                 let mut sq = worker.ring.submission();
                 for (slot, &(id, _)) in items.iter().enumerate() {
+                    // SAFETY: `worker.bufs` was resized to at least `n_wave * bpv` bytes, and
+                    // `slot < n_wave`, so `slot * bpv` is within the buffer or, for a
+                    // zero-length read, at most its end. The buffer is not resized while this
+                    // wave is in flight.
                     let ptr = unsafe { base_ptr.add(slot * bpv) };
                     let off = self.row_offset(id);
                     let sqe = io_uring::opcode::Read::new(fd, ptr, bpv as u32)
                         .offset(off)
                         .build()
                         .user_data(slot as u64);
-                    // SAFETY: `IoUringWave<'_>` borrows `&self` (keeping `fd` alive), is `!Send`,
-                    // and `worker.in_flight > 0` blocks any other use of `worker.bufs` until
-                    // `iouring_finish_wave` or `IoUringWave::drop` reaps all `n_wave` CQEs.
+                    // SAFETY: Each read targets a disjoint `bpv`-byte slot within `worker.bufs`,
+                    // and the validated `bpv` fits in `u32`. `IoUringWave<'_>` borrows `&self`
+                    // (keeping `fd` alive), is `!Send`, and `worker.in_flight > 0` blocks any
+                    // other use of `worker.bufs` until `iouring_finish_wave` or
+                    // `IoUringWave::drop` reaps all completions. If reaping or submission fails,
+                    // `iouring_with_worker` drops the ring before freeing the buffer.
                     unsafe {
                         sq.push(&sqe)
                             .expect("io_uring submission queue has capacity >= IOURING_WAVE_SIZE");
@@ -1402,6 +1424,9 @@ fn fadvise_dontneed(file: &File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // POSIX_FADV_DONTNEED = 4 on Linux.
     const POSIX_FADV_DONTNEED: i32 = 4;
+    // SAFETY: `file` owns the open file descriptor for the duration of this call.
+    // `posix_fadvise` takes only scalar arguments and does not access Rust memory; offset 0 and
+    // length 0 advise the whole file.
     let rc = unsafe { libc_posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
     if rc != 0 {
         return Err(std::io::Error::from_raw_os_error(rc));
@@ -1943,7 +1968,10 @@ fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, q
     debug_assert!(codes.len() >= query.len());
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on aarch64.
+        // SAFETY: NEON is mandatory on aarch64. Callers pass `codes` from a validated Bit8 row,
+        // which contains one byte per effective query dimension after its four-byte header. The
+        // kernel reads only indices below `query.len()`: 16 code bytes and four groups of four
+        // `f32` values per vector iteration, followed by scalar tail reads.
         let acc = unsafe { dot_f32_u8_neon(query, codes) };
         min_val * qsum + scale * acc
     }
@@ -1951,11 +1979,19 @@ fn score_bit8_with_qsum(query: &[f32], codes: &[u8], min_val: f32, scale: f32, q
     {
         let acc = match bit8_simd_kind() {
             Bit8SimdKind::Avx512 => {
-                // SAFETY: runtime-detected `avx512f` cached via `OnceLock`.
+                // SAFETY: `bit8_simd_kind()` selected this branch only after detecting AVX-512F.
+                // Callers pass `codes` from a validated Bit8 row with one byte per effective
+                // query dimension. The kernel reads only indices below `query.len()`, using
+                // unaligned 16-byte code loads and 16-lane `f32` loads followed by scalar tail
+                // reads.
                 unsafe { dot_f32_u8_avx512(query, codes) }
             }
             Bit8SimdKind::Avx2Fma => {
-                // SAFETY: runtime-detected `avx2` + `fma` cached via `OnceLock`.
+                // SAFETY: `bit8_simd_kind()` selected this branch only after detecting AVX2 and
+                // FMA. Callers pass `codes` from a validated Bit8 row with one byte per
+                // effective query dimension. The kernel reads only indices below `query.len()`,
+                // using unaligned 8-byte code loads and 8-lane `f32` loads followed by scalar
+                // tail reads.
                 unsafe { dot_f32_u8_avx2(query, codes) }
             }
             Bit8SimdKind::Scalar => dot_f32_u8_scalar(query, codes),
@@ -2609,6 +2645,9 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: The branch confirmed AVX2 and FMA support. `q` and `codes` are
+                    // initialized vectors of equal length `dims`, so every vector and scalar
+                    // read below `q.len()` is in bounds.
                     let avx2 = unsafe { dot_f32_u8_avx2(&q, &codes) };
                     let dtol = 1e-5 * ref_dot.abs().max(1.0);
                     assert!(
@@ -2617,6 +2656,9 @@ mod tests {
                     );
                 }
                 if is_x86_feature_detected!("avx512f") {
+                    // SAFETY: The branch confirmed AVX-512F support. `q` and `codes` are
+                    // initialized vectors of equal length `dims`, so every vector and scalar
+                    // read below `q.len()` is in bounds.
                     let avx512 = unsafe { dot_f32_u8_avx512(&q, &codes) };
                     let dtol = 1e-5 * ref_dot.abs().max(1.0);
                     assert!(

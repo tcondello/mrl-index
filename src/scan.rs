@@ -85,7 +85,9 @@ fn force_scalar_prefix() -> bool {
 pub fn prefetch_block(block: &PaxBlock64) {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: pointer is derived from a live reference; prefetch is a hint.
+        // SAFETY: `block` is a live 4096-byte `PaxBlock64`, and every prefetch offset is at most
+        // 4032 bytes, within that block. Prefetching is an SSE hint available on all x86_64 CPUs
+        // and neither reads nor writes Rust memory.
         unsafe {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let p = (block as *const PaxBlock64) as *const i8;
@@ -717,7 +719,11 @@ pub fn stage_prefix_ip_and_cs_split(ctx: &BlockScanCtx<'_>, state: &mut BlockSca
     {
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: gated by `is_x86_feature_detected!("avx2")`.
+            // SAFETY: `avx2_prefix_fastscan_available()` confirmed AVX2, BMI2, and FMA support.
+            // The kernel reads 16-byte LUTs from fixed `[u8; 16]` entries and 512-byte prefix
+            // banks paired with 16 LUTs, each covering 32-byte rows. It writes four 16-element
+            // groups into `sums` and eight 8-element groups into `code_dots`, both 64-element
+            // local arrays, using unaligned-capable stores.
             unsafe {
                 stage_prefix_ip_fastscan_avx2(ctx, state);
             }
@@ -1039,7 +1045,10 @@ pub fn stage_rabitq_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
 
     #[cfg(target_arch = "x86_64")]
     if avx2_prefix_fastscan_available() && !force_scalar_prefix() {
-        // SAFETY: gated by AVX2+FMA detection.
+        // SAFETY: `avx2_prefix_fastscan_available()` confirmed AVX2 and FMA support. Each mask
+        // load reads one complete `[i32; 8]` table entry selected by a `u8`, and the eight
+        // stores write disjoint groups of eight `f32` values into the 64-element local `s1_dot`
+        // array. All SIMD memory accesses are unaligned-capable.
         unsafe {
             stage_rabitq_ip_avx2(ctx, state);
         }
@@ -1180,7 +1189,10 @@ pub fn stage_tail_fold_ip(ctx: &BlockScanCtx<'_>, state: &mut BlockScanState) {
 
     #[cfg(target_arch = "x86_64")]
     if avx2_prefix_fastscan_available() && !force_scalar_prefix() {
-        // SAFETY: gated by AVX2+FMA detection.
+        // SAFETY: `avx2_prefix_fastscan_available()` confirmed AVX2 and FMA support. Each mask
+        // load reads one complete `[i32; 8]` table entry selected by a `u8`, and the eight
+        // stores write disjoint groups of eight `f32` values into the 64-element local `s4_dot`
+        // array. All SIMD memory accesses are unaligned-capable.
         unsafe {
             stage_tail_fold_ip_avx2(ctx, state);
         }
@@ -2181,7 +2193,11 @@ fn scan_block_masked_with_scan_cfg(
             && !force_scalar_prefix()
             && avx2_v2_fastscan_available()
         {
-            // SAFETY: gated by `OnceLock`-cached `avx2` + `bmi2` + `fma` + `f16c`.
+            // SAFETY: `avx2_v2_fastscan_available()` confirmed AVX2, FMA, and F16C support. The
+            // nibble helper receives 512, 1024, and 512 initialized bytes paired with 16, 32,
+            // and 16 LUTs respectively, so every 32-byte row and 16-byte LUT read is in bounds.
+            // The `u8` flag indexes the 256-entry cosine table, and the remaining
+            // unaligned-capable loads and stores cover complete eight-element local arrays.
             unsafe {
                 scan_block_v2_avx2(block, block_idx, plan, scan, active, shortlist, stats);
             }
@@ -2193,7 +2209,11 @@ fn scan_block_masked_with_scan_cfg(
             && plan.mid_codec == MidCodec::Rabitq
             && !force_scalar_prefix()
         {
-            // SAFETY: NEON is mandatory on aarch64.
+            // SAFETY: NEON is mandatory on aarch64. Each accumulation reads four 32-byte rows
+            // and four 16-byte LUTs: 4 groups per 512-byte prefix or tail bank and 8 groups per
+            // 1024-byte RaBitQ region, with LUT slices checked by the slicing operations.
+            // Dequantization writes eight pairs of four `f32` values into 64-element local
+            // arrays, and all NEON memory accesses support unaligned addresses.
             unsafe {
                 scan_block_v2_neon(block, block_idx, plan, scan, active, shortlist, stats);
             }

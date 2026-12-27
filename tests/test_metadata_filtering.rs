@@ -1,3 +1,4 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
 use std::collections::HashSet;
 
 use mrl_index::block::source;

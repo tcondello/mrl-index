@@ -6,6 +6,7 @@
 //! 3. FLOP reduction calculations for output projection head.
 
 #![allow(clippy::needless_range_loop)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 use mrl_index::block::{
     MRL_PREFIX_DIMS, RABITQ_DIMS, TAIL_FOLD_BLOCKS, TAIL_FOLD_DIMS, TAIL_START,
 };

@@ -7,6 +7,7 @@
 //! - `FSST` byte-exact passage compression + append-only delta/ring buffer for 0 ms ingest visibility
 
 #![allow(clippy::needless_range_loop)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod block;
 pub mod builder;
