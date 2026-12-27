@@ -365,7 +365,7 @@ impl MetadataIndex {
                 fs::create_dir_all(parent)?;
             }
         }
-        let bytes = self.to_bytes()?;
+        let bytes = self.encode_bytes()?;
         let tmp_path = path.with_extension("bin.tmp");
         {
             let mut f = File::create(&tmp_path)?;
@@ -377,7 +377,7 @@ impl MetadataIndex {
         Ok(())
     }
 
-    pub(crate) fn to_bytes(&mut self) -> std::io::Result<Vec<u8>> {
+    pub(crate) fn encode_bytes(&mut self) -> std::io::Result<Vec<u8>> {
         self.sort_ranges();
         let mut payload = Vec::new();
         // Categorical fields

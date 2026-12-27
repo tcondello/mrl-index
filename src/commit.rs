@@ -287,7 +287,7 @@ impl PreparedCommit {
         match metadata {
             MetadataChange::Keep => {}
             MetadataChange::Write(m) => {
-                let bytes = m.to_bytes()?;
+                let bytes = m.encode_bytes()?;
                 out.add("metadata.bin", &bytes, &tag)?;
             }
             MetadataChange::Remove => out.remove_metadata = true,
@@ -431,7 +431,7 @@ pub(crate) fn commit_ivf(
         match metadata {
             MetadataChange::Keep => {}
             MetadataChange::Write(m) => {
-                let bytes = m.to_bytes()?;
+                let bytes = m.encode_bytes()?;
                 stage("metadata.bin", &bytes)?;
             }
             MetadataChange::Remove => {
