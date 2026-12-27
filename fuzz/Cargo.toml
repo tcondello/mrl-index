@@ -1,0 +1,29 @@
+[package]
+name = "mrl-index-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+crc32fast = "1"
+mrl_index = { path = ".." }
+
+[[bin]]
+name = "metadata"
+path = "fuzz_targets/metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ivf"
+path = "fuzz_targets/ivf.rs"
+test = false
+doc = false
+bench = false

@@ -525,7 +525,16 @@ impl MetadataIndex {
                         "truncated roaring bitmap in metadata.bin",
                     ));
                 }
-                let bm = RoaringBitmap::deserialize_from(&payload[pos..end])?;
+                let mut bitmap_bytes = &payload[pos..end];
+                let decoded = RoaringBitmap::deserialize_from(&mut bitmap_bytes)?;
+                if !bitmap_bytes.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "trailing bytes in roaring bitmap in metadata.bin",
+                    ));
+                }
+                // Rebuild the bitmap so non-canonical containers cannot be serialized again.
+                let bm: RoaringBitmap = decoded.iter().collect();
                 cur.set_position(end as u64);
                 val_map.insert(val, bm);
             }

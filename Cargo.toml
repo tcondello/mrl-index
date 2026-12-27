@@ -13,6 +13,7 @@ exclude = [
     "data/",
     "docs/",
     "benchmarks/",
+    "fuzz/",
     "bench_data/",
     "bench_indexes/",
     "bench_results/",
