@@ -10,6 +10,7 @@
 
 pub mod block;
 pub mod builder;
+mod commit;
 pub mod config;
 pub mod db;
 pub mod delta;

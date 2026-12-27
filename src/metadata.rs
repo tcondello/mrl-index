@@ -359,12 +359,26 @@ impl MetadataIndex {
     /// Atomically persist this index to `path` (`*.tmp` + `sync_all()` + `rename`)
     /// with a CRC32-verified binary header.
     pub fn save(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
-        self.sort_ranges();
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
+        let bytes = self.to_bytes()?;
+        let tmp_path = path.with_extension("bin.tmp");
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        crate::commit::sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        Ok(())
+    }
 
+    pub(crate) fn to_bytes(&mut self) -> std::io::Result<Vec<u8>> {
+        self.sort_ranges();
         let mut payload = Vec::new();
         // Categorical fields
         write_u32(&mut payload, self.categorical.len() as u32);
@@ -394,23 +408,58 @@ impl MetadataIndex {
         let mut header = [0u8; METADATA_HEADER_BYTES];
         header[0..4].copy_from_slice(&METADATA_MAGIC);
         header[4..8].copy_from_slice(&METADATA_VERSION.to_le_bytes());
-        header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        let payload_len = u32::try_from(payload.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "metadata payload exceeds 4 GiB",
+            )
+        })?;
+        header[8..12].copy_from_slice(&payload_len.to_le_bytes());
         header[12..16].copy_from_slice(&crc.to_le_bytes());
 
-        let tmp_path = path.with_extension("bin.tmp");
-        {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(&header)?;
-            f.write_all(&payload)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        let mut out = Vec::with_capacity(METADATA_HEADER_BYTES + payload.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&payload);
+        Ok(out)
     }
 
     /// Load and CRC32-verify a binary `metadata.bin` file.
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let bytes = fs::read(path.as_ref())?;
+        let path = path.as_ref();
+        if path.file_name().is_some_and(|n| n == "metadata.bin") {
+            crate::commit::recover(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        }
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut header = Vec::new();
+        (&mut file)
+            .take(METADATA_HEADER_BYTES as u64)
+            .read_to_end(&mut header)?;
+        if header.len() == METADATA_HEADER_BYTES && header[0..4] == METADATA_MAGIC {
+            let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+            if version == METADATA_VERSION {
+                let payload_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64;
+                let expected = METADATA_HEADER_BYTES as u64 + payload_len;
+                if file_len != expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("metadata.bin size mismatch: got {file_len}, expected {expected}"),
+                    ));
+                }
+            }
+        }
+        let mut bytes = header;
+        file.take(
+            file_len
+                .saturating_sub(bytes.len() as u64)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut bytes)?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Decode and CRC32-verify serialized metadata.
+    pub fn from_bytes(bytes: &[u8]) -> std::io::Result<Self> {
         if bytes.len() < METADATA_HEADER_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -456,11 +505,13 @@ impl MetadataIndex {
         let mut cur = Cursor::new(payload);
         let mut idx = Self::new();
 
-        let n_cat_fields = read_u32(&mut cur)? as usize;
+        // Minimum encoded sizes: field length + count; value tag + bitmap length + bitmap;
+        // numeric value + id.
+        let n_cat_fields = read_count(&mut cur, 8)?;
         for _ in 0..n_cat_fields {
             let field = read_str(&mut cur)?;
-            let n_vals = read_u32(&mut cur)? as usize;
-            let mut val_map = HashMap::with_capacity(n_vals);
+            let n_vals = read_count(&mut cur, 6)?;
+            let mut val_map = HashMap::with_capacity(n_vals.min(1024));
             for _ in 0..n_vals {
                 let val = read_value(&mut cur)?;
                 let bm_len = read_u32(&mut cur)? as usize;
@@ -481,10 +532,10 @@ impl MetadataIndex {
             idx.categorical.insert(field, val_map);
         }
 
-        let n_num_fields = read_u32(&mut cur)? as usize;
+        let n_num_fields = read_count(&mut cur, 8)?;
         for _ in 0..n_num_fields {
             let field = read_str(&mut cur)?;
-            let n_entries = read_u32(&mut cur)? as usize;
+            let n_entries = read_count(&mut cur, 12)?;
             let mut col = Vec::with_capacity(n_entries);
             for _ in 0..n_entries {
                 let mut b8 = [0u8; 8];
@@ -495,7 +546,18 @@ impl MetadataIndex {
             }
             idx.numeric_ranges.insert(field, col);
         }
-        idx.numeric_sorted = true;
+        if cur.position() as usize != payload.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trailing bytes in metadata.bin",
+            ));
+        }
+        // Older or externally written files may contain unsorted numeric columns.
+        idx.numeric_sorted = idx
+            .numeric_ranges
+            .values()
+            .all(|col| col.windows(2).all(|w| w[0] <= w[1]));
+        idx.sort_ranges();
         Ok(idx)
     }
 }
@@ -590,11 +652,37 @@ fn read_u32(cur: &mut Cursor<&[u8]>) -> std::io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+fn remaining<'a>(cur: &Cursor<&'a [u8]>) -> &'a [u8] {
+    let data: &'a [u8] = cur.get_ref();
+    &data[(cur.position() as usize).min(data.len())..]
+}
+
+fn read_count(cur: &mut Cursor<&[u8]>, min_bytes: usize) -> std::io::Result<usize> {
+    let n = read_u32(cur)? as usize;
+    let available = remaining(cur).len();
+    if n > available / min_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("metadata.bin count {n} exceeds remaining {available} bytes"),
+        ));
+    }
+    Ok(n)
+}
+
 fn read_str(cur: &mut Cursor<&[u8]>) -> std::io::Result<String> {
     let len = read_u32(cur)? as usize;
-    let mut buf = vec![0u8; len];
-    cur.read_exact(&mut buf)?;
-    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let rest = remaining(cur);
+    if len > rest.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated string in metadata.bin",
+        ));
+    }
+    let s = std::str::from_utf8(&rest[..len])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        .to_owned();
+    cur.set_position(cur.position() + len as u64);
+    Ok(s)
 }
 
 fn read_value(cur: &mut Cursor<&[u8]>) -> std::io::Result<MetadataValue> {

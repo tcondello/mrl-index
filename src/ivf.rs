@@ -30,7 +30,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::time::Instant;
@@ -1824,43 +1824,51 @@ fn decode_ivf_bin(path: &Path) -> std::io::Result<IvfIndex> {
 }
 
 /// Persist IVF slab + binary routing table atomically under `dir` (`blocks.bin` + `ivf.bin`).
+///
+/// Both files are committed through a recovery journal. If the process stops during the
+/// commit, the next load completes or discards the whole commit.
 pub fn save_ivf_index(
     dir: impl AsRef<Path>,
     blocks: &[PaxBlock64],
     ivf: &IvfIndex,
 ) -> std::io::Result<()> {
-    let dir = dir.as_ref();
-    fs::create_dir_all(dir)?;
+    save_ivf_with_metadata(
+        dir.as_ref(),
+        blocks,
+        ivf,
+        crate::commit::MetadataChange::Keep,
+    )
+}
 
-    let blocks_tmp = dir.join("blocks.bin.tmp");
-    let blocks_path = dir.join("blocks.bin");
-    {
-        let mut f = File::create(&blocks_tmp)?;
-        f.write_all(bytemuck::cast_slice(blocks))?;
-        f.sync_all()?;
-    }
-    fs::rename(&blocks_tmp, &blocks_path)?;
-
+pub(crate) fn save_ivf_with_metadata(
+    dir: &Path,
+    blocks: &[PaxBlock64],
+    ivf: &IvfIndex,
+    metadata: crate::commit::MetadataChange<'_>,
+) -> std::io::Result<()> {
     let bin_bytes = encode_ivf_bin(ivf)?;
-    let ivf_tmp = dir.join("ivf.bin.tmp");
-    let ivf_path = dir.join("ivf.bin");
-    {
-        let mut f = File::create(&ivf_tmp)?;
-        f.write_all(&bin_bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&ivf_tmp, &ivf_path)?;
-    let legacy_json = dir.join("ivf.json");
-    if legacy_json.exists() {
-        let _ = fs::remove_file(&legacy_json);
-    }
-    Ok(())
+    crate::commit::commit_ivf(dir, blocks, &bin_bytes, metadata)
+}
+
+pub(crate) fn prepare_ivf_with_metadata(
+    dir: &Path,
+    blocks: &[PaxBlock64],
+    ivf: &IvfIndex,
+    metadata: crate::commit::MetadataChange<'_>,
+) -> std::io::Result<crate::commit::PreparedCommit> {
+    let bin_bytes = encode_ivf_bin(ivf)?;
+    crate::commit::PreparedCommit::new(dir, blocks, &bin_bytes, metadata)
+}
+
+pub(crate) fn encoded_ivf(ivf: &IvfIndex) -> std::io::Result<Vec<u8>> {
+    encode_ivf_bin(ivf)
 }
 
 /// Load `IvfIndex` routing metadata preferentially from binary `ivf.bin`, falling back to
 /// legacy `ivf.json` for 100% compatibility with `v0.4.0` indexes.
 pub fn load_ivf_meta(dir: impl AsRef<Path>) -> std::io::Result<IvfIndex> {
     let dir = dir.as_ref();
+    crate::commit::recover(dir)?;
     let bin_path = dir.join("ivf.bin");
     let ivf = if bin_path.is_file() {
         decode_ivf_bin(&bin_path)?
@@ -1926,6 +1934,7 @@ pub fn load_ivf_index_mmap_verified(
     verify_crcs: bool,
 ) -> std::io::Result<(BlockSlab, IvfIndex)> {
     let dir = dir.as_ref();
+    crate::commit::recover(dir)?;
     let blocks = BlockSlab::open_mmap(dir.join("blocks.bin"), residency)?;
     if blocks.first().is_some_and(|b| !b.is_v2_fastscan()) {
         return Err(std::io::Error::new(
@@ -1956,6 +1965,7 @@ pub fn load_ivf_index_verified(
     verify_crcs: bool,
 ) -> std::io::Result<(Vec<PaxBlock64>, IvfIndex)> {
     let dir = dir.as_ref();
+    crate::commit::recover(dir)?;
     let meta = fs::metadata(dir.join("blocks.bin"))?;
     let size = meta.len() as usize;
     if !size.is_multiple_of(BLOCK_BYTES) {

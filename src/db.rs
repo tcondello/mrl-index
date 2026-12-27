@@ -743,7 +743,7 @@ impl ConcurrentMrlDatabase {
                             if live.ivf.nlist == 0 && !live.delta.is_empty() {
                                 (true, None)
                             } else {
-                                (false, live.snapshot_for_shadow_compaction())
+                                (false, live.snapshot_for_background_compaction())
                             }
                         };
                         if needs_bootstrap {

@@ -307,6 +307,8 @@ impl IndexBuilder {
 
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(|e| format!("create dir failed: {e}"))?;
+        crate::commit::discard_pending(dir)
+            .map_err(|e| format!("clean stale commit journal failed: {e}"))?;
         // Remove stale delta/passages/metadata from any previous build in the same directory so
         // `LiveIvfIndex::open` or `MrlIndex.open` never replays obsolete WAL, text, or metadata rows.
         for stale in ["delta", "passages"] {
@@ -603,8 +605,7 @@ impl IndexBuilder {
             active_per_block,
             next_id: n as u64,
         };
-        save_ivf_index(dir, &all_blocks, &ivf)
-            .map_err(|e| format!("save IVF index failed: {e}"))?;
+        let mut phys_meta = None;
         if let Some(ms) = metadata {
             let mut logical_meta = MetadataIndex::new();
             for (i, doc) in ms.iter().enumerate() {
@@ -613,12 +614,15 @@ impl IndexBuilder {
                 }
             }
             if !logical_meta.is_empty() {
-                let mut phys_meta = logical_meta.remap_by_row_perm(&ivf.row_perm);
-                phys_meta
-                    .save(dir.join("metadata.bin"))
-                    .map_err(|e| format!("save metadata.bin failed: {e}"))?;
+                phys_meta = Some(logical_meta.remap_by_row_perm(&ivf.row_perm));
             }
         }
+        let change = match phys_meta.as_mut() {
+            Some(m) => crate::commit::MetadataChange::Write(m),
+            None => crate::commit::MetadataChange::Remove,
+        };
+        crate::ivf::save_ivf_with_metadata(dir, &all_blocks, &ivf, change)
+            .map_err(|e| format!("save IVF index failed: {e}"))?;
         drop((all_blocks, ivf));
 
         let live = LiveIvfIndex::open(dir, cfg, eden)
@@ -673,6 +677,8 @@ impl IndexBuilder {
         }
 
         fs::create_dir_all(dir).map_err(|e| format!("create dir failed: {e}"))?;
+        crate::commit::discard_pending(dir)
+            .map_err(|e| format!("clean stale commit journal failed: {e}"))?;
         // Remove stale delta/passages from any previous build in the same directory so
         // `LiveIvfIndex::open` or `MrlIndex.open` never replays obsolete WAL or text rows.
         for stale in ["delta", "passages"] {

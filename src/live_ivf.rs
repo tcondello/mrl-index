@@ -4,6 +4,9 @@
 //! with optional Stage-2 rerank. `compact_delta` assigns buffered vectors via
 //! [`crate::ivf::assign_centroids_auto_batch`] and appends them into cluster slabs.
 
+mod background;
+use background::{MainSnapshot, PreparedShadow};
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -113,6 +116,8 @@ pub struct LiveIvfIndex {
     /// Optional live delta metadata index keyed by logical `row_id`.
     /// `None` when `delta/delta_metadata.bin` is absent.
     pub delta_meta: Option<MetadataIndex>,
+    /// Incremented whenever the main slab is persisted or replaced.
+    main_generation: u64,
 }
 
 impl LiveIvfIndex {
@@ -135,6 +140,7 @@ impl LiveIvfIndex {
         verify_crcs: bool,
     ) -> Result<Self, LiveIvfError> {
         let dir = dir.as_ref().to_path_buf();
+        crate::commit::recover(&dir)?;
         let (mut blocks, mut ivf) = if dir.join("ivf.bin").exists() || dir.join("ivf.json").exists()
         {
             crate::ivf::load_ivf_index_mmap_verified(&dir, config.slab_residency, verify_crcs)?
@@ -295,6 +301,7 @@ impl LiveIvfIndex {
             id_to_packed: None,
             ivf_meta,
             delta_meta,
+            main_generation: 0,
         })
     }
 
@@ -335,6 +342,7 @@ impl LiveIvfIndex {
             id_to_packed: None,
             ivf_meta: None,
             delta_meta: None,
+            main_generation: 0,
         })
     }
 
@@ -1617,19 +1625,26 @@ impl LiveIvfIndex {
             None
         };
 
+        let mut new_meta = self
+            .delta_meta
+            .as_ref()
+            .map(|dm| dm.remap_by_row_perm(&remapped.row_perm))
+            .filter(|m| !m.is_empty());
+        let change = match new_meta.as_mut() {
+            Some(m) => crate::commit::MetadataChange::Write(m),
+            None => crate::commit::MetadataChange::Keep,
+        };
+        // Persist main slab and metadata atomically BEFORE clearing delta WAL for crash safety.
+        crate::ivf::save_ivf_with_metadata(&self.dir, &blocks, &remapped, change)?;
         self.blocks = BlockSlab::from(blocks);
+        self.main_generation = self.main_generation.wrapping_add(1);
         self.ivf = remapped;
         self.stage2 = new_stage2;
-        if let Some(dm) = self.delta_meta.take() {
-            let mut new_ivf_meta = dm.remap_by_row_perm(&self.ivf.row_perm);
-            if !new_ivf_meta.is_empty() {
-                new_ivf_meta.save(self.dir.join("metadata.bin"))?;
-                self.ivf_meta = Some(new_ivf_meta);
-            }
+        self.delta_meta = None;
+        if let Some(m) = new_meta {
+            self.ivf_meta = Some(m);
         }
-        // Persist main slab atomically BEFORE clearing delta WAL for crash safety.
         self.id_to_packed = None;
-        self.save_main()?;
         self.delta.clear_atomic()?;
         let _ = std::fs::remove_file(self.dir.join("delta").join("delta_metadata.bin"));
         Ok(())
@@ -1650,7 +1665,7 @@ impl LiveIvfIndex {
 
     /// Promote delta into main IVF clusters (+ Stage-2 append).
     ///
-    /// Rollback-safe: persists `blocks.bin` + `ivf.json` into locals before swapping onto `self`,
+    /// Rollback-safe: persists `blocks.bin`, `ivf.bin`, and `metadata.bin` together before swapping onto `self`,
     /// deduplicates any delta IDs already committed to `row_perm` (on compaction retry), and
     /// returns an explicit error if any uncompacted delta ID precedes `stage2.meta().n`.
     pub fn compact_delta(&mut self) -> Result<CompactStats, LiveIvfError> {
@@ -1696,8 +1711,13 @@ impl LiveIvfIndex {
             if !self.delta.external_tombstones().is_empty() || self.ivf.next_id < self.next_id {
                 let mut next_ivf = self.ivf.clone();
                 next_ivf.next_id = next_ivf.next_id.max(self.next_id);
-                crate::ivf::save_ivf_index(&self.dir, &self.blocks, &next_ivf)?;
+                let change = match self.ivf_meta.as_mut() {
+                    Some(m) => crate::commit::MetadataChange::Write(m),
+                    None => crate::commit::MetadataChange::Keep,
+                };
+                crate::ivf::save_ivf_with_metadata(&self.dir, &self.blocks, &next_ivf, change)?;
                 self.ivf = next_ivf;
+                self.main_generation = self.main_generation.wrapping_add(1);
             }
             self.delta.clear_atomic()?;
             return Ok(CompactStats {
@@ -1762,13 +1782,8 @@ impl LiveIvfIndex {
         for (j, &c) in assigns.iter().enumerate() {
             buckets[c as usize].push(j);
         }
-        let mut staged_blocks = self.blocks.clone();
+        let mut added_blocks: Vec<PaxBlock64> = Vec::new();
         let mut staged_ivf = self.ivf.clone();
-        let old_perm_for_meta = if self.ivf_meta.is_some() || self.delta_meta.is_some() {
-            Some(self.ivf.row_perm.clone())
-        } else {
-            None
-        };
         for (c, bucket) in buckets.iter().enumerate() {
             if bucket.is_empty() {
                 continue;
@@ -1787,50 +1802,22 @@ impl LiveIvfIndex {
                 let mut block = encode_block_with_fit(&refs, &ts, &src, d, Some(&self.eden));
                 block.header.coarse_cluster_id = c as u16;
                 block.recompute_crc();
-                staged_blocks.push(block);
+                added_blocks.push(block);
                 staged_ivf.row_perm.extend_from_slice(&slot_rows);
             }
         }
-        Self::repack_blocks_by_cluster_in(staged_blocks.make_owned(), &mut staged_ivf);
+        let staged_blocks = BlockSlab::from(Self::gather_repacked(
+            &self.blocks,
+            &added_blocks,
+            &mut staged_ivf,
+        ));
         staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
 
-        // Persist the staged slab, then remap physical-slot metadata before swapping,
+        // Persist the staged slab and remapped metadata together before swapping,
         // so a failed save leaves in-memory state consistent with the previous disk image.
-        crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
-        if let Some(old_perm) = old_perm_for_meta {
-            let mut logical_to_new_phys: HashMap<u32, u32> =
-                HashMap::with_capacity(staged_ivf.row_perm.len());
-            for (packed, &rid) in staged_ivf.row_perm.iter().enumerate() {
-                if rid != u32::MAX {
-                    logical_to_new_phys.insert(rid, packed as u32);
-                }
-            }
-            let mut merged = if let Some(ref existing) = self.ivf_meta {
-                let mut old_to_new_phys: HashMap<u32, u32> = HashMap::with_capacity(old_perm.len());
-                for (old_packed, &rid) in old_perm.iter().enumerate() {
-                    if rid != u32::MAX {
-                        if let Some(&new_packed) = logical_to_new_phys.get(&rid) {
-                            old_to_new_phys.insert(old_packed as u32, new_packed);
-                        }
-                    }
-                }
-                existing.remap_ids(&old_to_new_phys)
-            } else {
-                MetadataIndex::new()
-            };
-            if let Some(dm) = self.delta_meta.take() {
-                let remapped_delta = dm.remap_ids(&logical_to_new_phys);
-                merged.merge_from(&remapped_delta);
-            }
-            if !merged.is_empty() {
-                merged.save(self.dir.join("metadata.bin"))?;
-                self.ivf_meta = Some(merged);
-            } else {
-                self.ivf_meta = None;
-                let _ = std::fs::remove_file(self.dir.join("metadata.bin"));
-            }
-        }
-        self.blocks = staged_blocks;
+        self.persist_compacted(&staged_blocks, &staged_ivf, None)?;
+        self.blocks = self.mapped_or(staged_blocks);
+        self.main_generation = self.main_generation.wrapping_add(1);
         self.ivf = staged_ivf;
         self.id_to_packed = None;
         self.delta.clear_atomic()?;
@@ -1841,37 +1828,105 @@ impl LiveIvfIndex {
         })
     }
 
-    fn repack_blocks_by_cluster_in(blocks: &mut Vec<PaxBlock64>, ivf: &mut IvfIndex) {
-        let nlist = ivf.nlist;
-        let mut buckets: Vec<Vec<(PaxBlock64, [u32; VECTORS_PER_BLOCK])>> = vec![Vec::new(); nlist];
-        for (bi, block) in blocks.iter().enumerate() {
-            let c = block.header.coarse_cluster_id as usize;
-            if c >= nlist {
-                continue;
+    /// Commit a compacted slab together with metadata remapped to its physical slots,
+    /// then update in-memory metadata. `delta_ids` restricts which delta metadata is merged;
+    /// `None` merges all delta metadata.
+    fn persist_compacted(
+        &mut self,
+        blocks: &[PaxBlock64],
+        next_ivf: &IvfIndex,
+        delta_ids: Option<&HashSet<u64>>,
+    ) -> Result<(), LiveIvfError> {
+        use crate::commit::MetadataChange;
+        if self.ivf_meta.is_none() && self.delta_meta.is_none() {
+            crate::ivf::save_ivf_index(&self.dir, blocks, next_ivf)?;
+            return Ok(());
+        }
+        let mut merged = merge_compaction_metadata(
+            self.ivf_meta.as_ref(),
+            self.delta_meta.as_ref(),
+            &self.ivf.row_perm,
+            &next_ivf.row_perm,
+            delta_ids,
+        );
+        let change = if merged.is_empty() {
+            MetadataChange::Remove
+        } else {
+            MetadataChange::Write(&mut merged)
+        };
+        crate::ivf::save_ivf_with_metadata(&self.dir, blocks, next_ivf, change)?;
+        self.ivf_meta = if merged.is_empty() {
+            None
+        } else {
+            Some(merged)
+        };
+        if delta_ids.is_none() {
+            self.delta_meta = None;
+        }
+        Ok(())
+    }
+
+    /// Build the next slab in cluster order with a single copy of each block.
+    /// `next_ivf.row_perm` must contain the rows of `base` followed by the rows of `added`.
+    fn gather_repacked(
+        base: &[PaxBlock64],
+        added: &[PaxBlock64],
+        next_ivf: &mut IvfIndex,
+    ) -> Vec<PaxBlock64> {
+        let nlist = next_ivf.nlist;
+        let get = |i: usize| -> &PaxBlock64 {
+            if i < base.len() {
+                &base[i]
+            } else {
+                &added[i - base.len()]
             }
-            let mut slots = [u32::MAX; VECTORS_PER_BLOCK];
-            let base = bi * VECTORS_PER_BLOCK;
+        };
+        let total = base.len() + added.len();
+        let mut counts = vec![0usize; nlist];
+        for i in 0..total {
+            let c = get(i).header.coarse_cluster_id as usize;
+            if c < nlist {
+                counts[c] += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(nlist + 1);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            offsets.push(acc);
+        }
+        let mut order = vec![0usize; acc];
+        let mut cursor = offsets[..nlist].to_vec();
+        for i in 0..total {
+            let c = get(i).header.coarse_cluster_id as usize;
+            if c < nlist {
+                order[cursor[c]] = i;
+                cursor[c] += 1;
+            }
+        }
+
+        let mut new_blocks = Vec::with_capacity(acc);
+        let mut new_perm = Vec::with_capacity(acc * VECTORS_PER_BLOCK);
+        for bi in order {
+            new_blocks.push(*get(bi));
+            let start = bi * VECTORS_PER_BLOCK;
             for s in 0..VECTORS_PER_BLOCK {
-                if let Some(&r) = ivf.row_perm.get(base + s) {
-                    slots[s] = r;
-                }
+                new_perm.push(
+                    next_ivf
+                        .row_perm
+                        .get(start + s)
+                        .copied()
+                        .unwrap_or(u32::MAX),
+                );
             }
-            buckets[c].push((*block, slots));
         }
-        let mut new_blocks = Vec::with_capacity(blocks.len());
-        let mut new_perm = Vec::with_capacity(ivf.row_perm.len());
-        let mut ranges = Vec::with_capacity(nlist);
-        for bucket in buckets {
-            let start = new_blocks.len() as u32;
-            for (b, slots) in bucket {
-                new_blocks.push(b);
-                new_perm.extend_from_slice(&slots);
-            }
-            ranges.push((start, new_blocks.len() as u32));
-        }
-        *blocks = new_blocks;
-        ivf.row_perm = new_perm;
-        ivf.cluster_ranges = ranges;
+        next_ivf.row_perm = new_perm;
+        next_ivf.cluster_ranges = offsets
+            .windows(2)
+            .map(|w| (w[0] as u32, w[1] as u32))
+            .collect();
+        new_blocks
     }
 
     /// Snapshot delta rows and read-only IVF routing metadata under a shared read lock
@@ -1904,6 +1959,7 @@ impl LiveIvfIndex {
             omeans: self.ivf.omeans.clone(),
             omeans_probe_cells: self.config.omeans_probe_cells.max(1),
             eden: self.eden.clone(),
+            main: None,
         })
     }
 
@@ -1912,7 +1968,7 @@ impl LiveIvfIndex {
     /// being built.
     pub(crate) fn apply_shadow_compaction(
         &mut self,
-        plan: ShadowCompactionPlan,
+        mut plan: ShadowCompactionPlan,
     ) -> Result<CompactStats, LiveIvfError> {
         let t0 = plan.started_at;
         if self.ivf.nlist == 0 || self.ivf.nlist != plan.nlist {
@@ -1966,87 +2022,65 @@ impl LiveIvfIndex {
             }
         }
 
+        let published = match plan.prepared.take() {
+            Some(prepared) => self.try_publish_prepared_shadow(
+                prepared,
+                &compacted_ids,
+                &plan.ids,
+                &plan.ext_tombstones,
+            )?,
+            None => false,
+        };
+
         // Stage the spliced slab and persist it before swapping, so a failed save
         // leaves in-memory state consistent with disk.
-        let mut staged_blocks = self.blocks.clone();
-        let mut staged_ivf = self.ivf.clone();
-        for (mut block, mut slot_rows) in plan.new_blocks {
-            let mut any_live = false;
-            let mut mutated = false;
-            for (s, rid) in slot_rows.iter_mut().enumerate() {
-                if *rid != u32::MAX {
-                    if !compacted_ids.contains(&(*rid as u64)) {
-                        *rid = u32::MAX;
-                        block.set_tombstone(s);
-                        mutated = true;
-                    } else {
-                        any_live = true;
+        if !published {
+            let mut added_blocks: Vec<PaxBlock64> = Vec::new();
+            let mut staged_ivf = self.ivf.clone();
+            for (mut block, mut slot_rows) in plan.new_blocks {
+                let mut any_live = false;
+                let mut mutated = false;
+                for (s, rid) in slot_rows.iter_mut().enumerate() {
+                    if *rid != u32::MAX {
+                        if !compacted_ids.contains(&(*rid as u64)) {
+                            *rid = u32::MAX;
+                            block.set_tombstone(s);
+                            mutated = true;
+                        } else {
+                            any_live = true;
+                        }
                     }
                 }
+                if !any_live {
+                    continue;
+                }
+                if mutated {
+                    block.recompute_crc();
+                }
+                added_blocks.push(block);
+                staged_ivf.row_perm.extend_from_slice(&slot_rows);
             }
-            if !any_live {
-                continue;
-            }
-            if mutated {
-                block.recompute_crc();
-            }
-            staged_blocks.push(block);
-            staged_ivf.row_perm.extend_from_slice(&slot_rows);
-        }
 
-        if n_surviving > 0 {
-            Self::repack_blocks_by_cluster_in(staged_blocks.make_owned(), &mut staged_ivf);
-        }
-        if n_surviving > 0 || !plan.ext_tombstones.is_empty() || staged_ivf.next_id < self.next_id {
-            staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
-            let old_perm = self.ivf.row_perm.clone();
-            crate::ivf::save_ivf_index(&self.dir, &staged_blocks, &staged_ivf)?;
-            if self.ivf_meta.is_some() || self.delta_meta.is_some() {
-                let mut logical_to_new_phys: HashMap<u32, u32> =
-                    HashMap::with_capacity(staged_ivf.row_perm.len());
-                for (packed, &rid) in staged_ivf.row_perm.iter().enumerate() {
-                    if rid != u32::MAX {
-                        logical_to_new_phys.insert(rid, packed as u32);
-                    }
-                }
-                let mut merged = if let Some(ref existing) = self.ivf_meta {
-                    let mut old_to_new_phys: HashMap<u32, u32> =
-                        HashMap::with_capacity(old_perm.len());
-                    for (old_packed, &rid) in old_perm.iter().enumerate() {
-                        if rid != u32::MAX {
-                            if let Some(&new_packed) = logical_to_new_phys.get(&rid) {
-                                old_to_new_phys.insert(old_packed as u32, new_packed);
-                            }
-                        }
-                    }
-                    existing.remap_ids(&old_to_new_phys)
-                } else {
-                    MetadataIndex::new()
-                };
-                if let Some(dm) = self.delta_meta.as_ref() {
-                    let mut compacted_to_phys: HashMap<u32, u32> =
-                        HashMap::with_capacity(compacted_ids.len());
-                    for &id in &compacted_ids {
-                        if let Ok(id_u32) = u32::try_from(id) {
-                            if let Some(&phys) = logical_to_new_phys.get(&id_u32) {
-                                compacted_to_phys.insert(id_u32, phys);
-                            }
-                        }
-                    }
-                    let remapped_delta = dm.remap_ids(&compacted_to_phys);
-                    merged.merge_from(&remapped_delta);
-                }
-                if !merged.is_empty() {
-                    merged.save(self.dir.join("metadata.bin"))?;
-                    self.ivf_meta = Some(merged);
-                } else {
-                    self.ivf_meta = None;
-                    let _ = std::fs::remove_file(self.dir.join("metadata.bin"));
-                }
+            let staged_blocks = if n_surviving > 0 {
+                BlockSlab::from(Self::gather_repacked(
+                    &self.blocks,
+                    &added_blocks,
+                    &mut staged_ivf,
+                ))
+            } else {
+                self.blocks.clone()
+            };
+            if n_surviving > 0
+                || !plan.ext_tombstones.is_empty()
+                || staged_ivf.next_id < self.next_id
+            {
+                staged_ivf.next_id = staged_ivf.next_id.max(self.next_id);
+                self.persist_compacted(&staged_blocks, &staged_ivf, Some(&compacted_ids))?;
+                self.blocks = self.mapped_or(staged_blocks);
+                self.main_generation = self.main_generation.wrapping_add(1);
+                self.ivf = staged_ivf;
+                self.id_to_packed = None;
             }
-            self.blocks = staged_blocks;
-            self.ivf = staged_ivf;
-            self.id_to_packed = None;
         }
 
         // Remove only the compacted IDs and already-persisted external tombstones so any
@@ -2288,6 +2322,52 @@ pub struct CompactStats {
     pub secs: f64,
 }
 
+fn merge_compaction_metadata(
+    ivf_meta: Option<&MetadataIndex>,
+    delta_meta: Option<&MetadataIndex>,
+    old_perm: &[u32],
+    new_perm: &[u32],
+    delta_ids: Option<&HashSet<u64>>,
+) -> MetadataIndex {
+    let mut logical_to_new_phys: HashMap<u32, u32> = HashMap::with_capacity(new_perm.len());
+    for (packed, &rid) in new_perm.iter().enumerate() {
+        if rid != u32::MAX {
+            logical_to_new_phys.insert(rid, packed as u32);
+        }
+    }
+    let mut merged = if let Some(ref existing) = ivf_meta {
+        let mut old_to_new_phys: HashMap<u32, u32> = HashMap::with_capacity(old_perm.len());
+        for (old_packed, &rid) in old_perm.iter().enumerate() {
+            if rid != u32::MAX {
+                if let Some(&new_packed) = logical_to_new_phys.get(&rid) {
+                    old_to_new_phys.insert(old_packed as u32, new_packed);
+                }
+            }
+        }
+        existing.remap_ids(&old_to_new_phys)
+    } else {
+        MetadataIndex::new()
+    };
+    if let Some(dm) = delta_meta.as_ref() {
+        let remapped_delta = match delta_ids {
+            Some(ids) => {
+                let mut compacted_to_phys = HashMap::with_capacity(ids.len());
+                for &id in ids {
+                    if let Ok(id_u32) = u32::try_from(id) {
+                        if let Some(&phys) = logical_to_new_phys.get(&id_u32) {
+                            compacted_to_phys.insert(id_u32, phys);
+                        }
+                    }
+                }
+                dm.remap_ids(&compacted_to_phys)
+            }
+            None => dm.remap_ids(&logical_to_new_phys),
+        };
+        merged.merge_from(&remapped_delta);
+    }
+    merged
+}
+
 /// Read-only snapshot of delta rows and IVF routing metadata for lock-free shadow compaction.
 pub(crate) struct ShadowCompactionSnapshot {
     ids: Vec<u64>,
@@ -2302,6 +2382,7 @@ pub(crate) struct ShadowCompactionSnapshot {
     omeans: Option<crate::ivf::OMeansCoarse>,
     omeans_probe_cells: usize,
     eden: EdenFit,
+    main: Option<MainSnapshot>,
 }
 
 /// Pre-assigned, pre-encoded shadow compaction output ready to be spliced under a brief write lock.
@@ -2312,11 +2393,13 @@ pub(crate) struct ShadowCompactionPlan {
     embs: Vec<f32>,
     ext_tombstones: HashSet<u64>,
     new_blocks: Vec<(PaxBlock64, [u32; VECTORS_PER_BLOCK])>,
+    prepared: Option<PreparedShadow>,
 }
 
 impl ShadowCompactionSnapshot {
     /// Run centroid assignment and `PaxBlock64` v2 encoding completely lock-free.
-    pub(crate) fn build_plan(self) -> ShadowCompactionPlan {
+    pub(crate) fn build_plan(mut self) -> ShadowCompactionPlan {
+        let main = self.main.take();
         let started_at = Instant::now();
         let n = self.ids.len();
         let d = self.dims;
@@ -2367,6 +2450,12 @@ impl ShadowCompactionSnapshot {
                 }
             }
         }
+        // If background preparation fails, the final apply step retries and reports any error.
+        let prepared = main.and_then(|m| {
+            m.prepare(&self.ids, &new_blocks, &self.ext_tombstones)
+                .ok()
+                .flatten()
+        });
         ShadowCompactionPlan {
             started_at,
             nlist,
@@ -2374,6 +2463,7 @@ impl ShadowCompactionSnapshot {
             embs: self.embs,
             ext_tombstones: self.ext_tombstones,
             new_blocks,
+            prepared,
         }
     }
 }
@@ -3279,5 +3369,12 @@ mod tests {
         assert_eq!(c_dec.k, c_orig.k);
         assert_eq!(c_dec.bottleneck(), c_orig.bottleneck());
         assert!((c_dec.recall_at_k - c_orig.recall_at_k).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+impl ShadowCompactionPlan {
+    pub(crate) fn has_prepared_commit(&self) -> bool {
+        self.prepared.is_some()
     }
 }
