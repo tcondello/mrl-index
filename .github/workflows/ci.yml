@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -35,14 +38,43 @@ jobs:
   rust-macos:
     name: Rust macOS ARM64 (NEON)
     runs-on: macos-latest
-    # Run on main pushes and manual dispatch so PRs are not blocked by macOS runner queues.
-    if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Release tests (default features)
         run: cargo test --release
+
+  rust-windows:
+    name: Rust Windows (compile check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check core library (default features)
+        run: cargo check --locked --lib
+      - name: Check all targets (all features)
+        run: cargo check --locked --all-targets --all-features
+
+  rust-msrv:
+    name: Rust MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read minimum supported Rust version
+        id: msrv
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Check core library (default features)
+        run: cargo check --locked --lib
+      - name: Check all targets (all features)
+        run: cargo check --locked --all-targets --all-features
 
   python:
     name: Python bindings (ubuntu-latest)
