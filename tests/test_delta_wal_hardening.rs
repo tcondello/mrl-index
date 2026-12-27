@@ -1,4 +1,5 @@
 //! Integration tests for Issue #59: fetch_text on tombstoned IDs & strict Stage-2 ordinal check.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use mrl_index::builder::IndexBuilder;
 use mrl_index::db::MrlDatabase;

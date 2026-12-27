@@ -1570,8 +1570,16 @@ impl Deref for BlockSlab {
         match self {
             Self::Owned(v) => v.as_slice(),
             Self::MmapCopy { mmap, len } => {
-                // SAFETY: alignment (`align_of::<PaxBlock64>()`) and exact length (`len * 4096`)
-                // are verified in `BlockSlab::open_mmap`, and `PaxBlock64` is `bytemuck::Pod`.
+                assert!(
+                    *len <= mmap.len() / BLOCK_BYTES
+                        && (mmap.as_ptr() as usize)
+                            .is_multiple_of(std::mem::align_of::<PaxBlock64>()),
+                    "invalid mapped BlockSlab length or alignment"
+                );
+                // SAFETY: The checks above ensure that `mmap` contains at least `len` complete
+                // `PaxBlock64` values and is aligned for that type. `PaxBlock64` is `Pod`, so
+                // every initialized byte pattern is valid, and the returned slice borrows the
+                // mapping.
                 unsafe { std::slice::from_raw_parts(mmap.as_ptr() as *const PaxBlock64, *len) }
             }
         }
@@ -1584,7 +1592,16 @@ impl DerefMut for BlockSlab {
         match self {
             Self::Owned(v) => v.as_mut_slice(),
             Self::MmapCopy { mmap, len } => {
-                // SAFETY: `mmap` is exclusively owned (`&mut self`) and `MAP_PRIVATE` COW.
+                assert!(
+                    *len <= mmap.len() / BLOCK_BYTES
+                        && (mmap.as_ptr() as usize)
+                            .is_multiple_of(std::mem::align_of::<PaxBlock64>()),
+                    "invalid mapped BlockSlab length or alignment"
+                );
+                // SAFETY: The checks above ensure that `mmap` contains at least `len` complete
+                // `PaxBlock64` values and is aligned for that type. `PaxBlock64` is `Pod`, so
+                // every initialized byte pattern is valid. `&mut self` gives exclusive access to
+                // the writable mapping for the lifetime of the returned slice.
                 unsafe {
                     std::slice::from_raw_parts_mut(mmap.as_mut_ptr() as *mut PaxBlock64, *len)
                 }
@@ -2141,14 +2158,28 @@ fn l2_normalize_inplace(v: &mut [f32]) {
 fn resolve_dot_full() -> fn(&[f32], &[f32], usize) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on aarch64. Every caller passes slices with at least `d`
+        // initialized elements: queries are limited to `cluster_dims.min(query.len())`, and the
+        // other slices are checked ranges of length `d` or `MRL_CENTROID_DIMS`. The kernel reads
+        // only indices below `d`, using unaligned-capable NEON loads and scalar tail reads.
         |a, b, d| unsafe { dot_full_neon(a, b, d) }
     }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F was detected before returning this function. Every caller passes
+            // slices with at least `d` initialized elements: queries are limited to
+            // `cluster_dims.min(query.len())`, and the other slices are checked ranges of length
+            // `d` or `MRL_CENTROID_DIMS`. The kernel reads only indices below `d`, using
+            // unaligned 16-lane loads and scalar tail reads.
             return |a, b, d| unsafe { dot_full_avx512(a, b, d) };
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were detected before returning this function. Every caller
+            // passes slices with at least `d` initialized elements: queries are limited to
+            // `cluster_dims.min(query.len())`, and the other slices are checked ranges of length
+            // `d` or `MRL_CENTROID_DIMS`. The kernel reads only indices below `d`, using
+            // unaligned eight-lane loads and scalar tail reads.
             return |a, b, d| unsafe { dot_full_avx2(a, b, d) };
         }
         dot_full_scalar
@@ -2279,10 +2310,18 @@ fn sgemm_mrl_scores(
     nlist: usize,
     scores: &mut [f32],
 ) {
-    debug_assert_eq!(batch_mrl.len(), bsz * MRL_CENTROID_DIMS);
-    debug_assert_eq!(centroids_mrl.len(), nlist * MRL_CENTROID_DIMS);
-    debug_assert_eq!(scores.len(), bsz * nlist);
+    assert!(
+        bsz.checked_mul(MRL_CENTROID_DIMS) == Some(batch_mrl.len())
+            && nlist.checked_mul(MRL_CENTROID_DIMS) == Some(centroids_mrl.len())
+            && bsz.checked_mul(nlist) == Some(scores.len()),
+        "sgemm_mrl_scores: matrix dimensions do not match buffer lengths"
+    );
     // C = A * B, A: bsz×64, B: 64×nlist (centroids row-major nlist×64 → transpose view)
+    // SAFETY: The assertions above ensure that the three slices contain the checked numbers of
+    // initialized elements required by the matrix dimensions. The strides read `batch_mrl` as
+    // row-major and `centroids_mrl` transposed, and write contiguous row-major `scores`. The
+    // exclusive output borrow cannot alias either input, and the dimensions fit in `isize`
+    // because the slices are bounded by `isize::MAX` bytes.
     unsafe {
         matrixmultiply::sgemm(
             bsz,

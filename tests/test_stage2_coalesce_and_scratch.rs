@@ -1,3 +1,4 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
 use mrl_index::block::EMBED_DIMS_768;
 use mrl_index::config::Stage2IoMode;
 use mrl_index::db::{MrlDatabase, SearchOpts};

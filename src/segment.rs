@@ -114,6 +114,10 @@ impl SegmentReader {
 
         match residency {
             SlabResidency::RamLocked | SlabResidency::MmapWillneed => {
+                // SAFETY: The segment file is opened read-only and mapped read-only. This reader
+                // never modifies the file; the mapping remains valid only while the underlying
+                // file is neither modified nor truncated by other writers, which is the
+                // immutability assumption for published segment files.
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
                 {
                     // Advise willneed when residency asks or when explicitly prefaulting.

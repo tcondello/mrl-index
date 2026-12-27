@@ -15,6 +15,7 @@
 //! part of the recommended application API.
 
 #![allow(clippy::needless_range_loop)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod block;
 pub mod builder;

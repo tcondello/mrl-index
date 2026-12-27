@@ -8,6 +8,7 @@
 //!    and shortlist reranking tradeoffs.
 
 #![allow(clippy::needless_range_loop, clippy::manual_memcpy)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,12 +36,36 @@ fn simulate_metal_shader_threadgroup(
     block.meta.copy_from_slice(meta);
 
     // Cast 64-bit stratum arrays to u32 slices
+    // SAFETY: `stratum1_rabitq.dim_bits` is `[u64; 128]`, the same size and without padding as
+    // `[u32; 256]`. The source is 64-byte aligned, which satisfies `u32` alignment, every bit
+    // pattern is valid for both integer types, and this is an exclusive borrow of a distinct
+    // field.
     let s1_u32: &mut [u32; 256] =
         unsafe { std::mem::transmute(&mut block.stratum1_rabitq.dim_bits) };
+    // SAFETY: `stratum4_mid.dim_bits` is `[u64; 64]`, the same size and without padding as
+    // `[u32; 128]`. The source is 64-byte aligned, which satisfies `u32` alignment, every bit
+    // pattern is valid for both integer types, and this is an exclusive borrow of a distinct
+    // field.
     let s4_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum4_mid.dim_bits) };
+    // SAFETY: `stratum0_sign.dim_bits` is `[u64; 64]`, the same size and without padding as
+    // `[u32; 128]`. The source is 64-byte aligned, which satisfies `u32` alignment, every bit
+    // pattern is valid for both integer types, and this is an exclusive borrow of a distinct
+    // field.
     let s0_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum0_sign.dim_bits) };
+    // SAFETY: `stratum2_msb1.dim_bits` is `[u64; 64]`, the same size and without padding as
+    // `[u32; 128]`. The source is 64-byte aligned, which satisfies `u32` alignment, every bit
+    // pattern is valid for both integer types, and this is an exclusive borrow of a distinct
+    // field.
     let s2_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum2_msb1.dim_bits) };
+    // SAFETY: `stratum3_msb2.dim_bits` is `[u64; 64]`, the same size and without padding as
+    // `[u32; 128]`. The source is 64-byte aligned, which satisfies `u32` alignment, every bit
+    // pattern is valid for both integer types, and this is an exclusive borrow of a distinct
+    // field.
     let s3_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum3_msb2.dim_bits) };
+    // SAFETY: `stratum5_lsb.dim_bits` is `[u64; 64]`, the same size and without padding as
+    // `[u32; 128]`. The source is 64-byte aligned, which satisfies `u32` alignment, every bit
+    // pattern is valid for both integer types, and this is an exclusive borrow of a distinct
+    // field.
     let s5_u32: &mut [u32; 128] = unsafe { std::mem::transmute(&mut block.stratum5_lsb.dim_bits) };
 
     // Simulate 2 SIMD-groups of 32 threads
@@ -197,9 +222,11 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
     const TRIALS: usize = 1000;
 
     for trial in 0..TRIALS {
-        // Shared buffer of 256 u32 words
-        let mut buffer = Box::new([0u32; NUM_WORDS_32]);
-        let ptr = buffer.as_mut_ptr() as usize;
+        // Shared buffer of 256 u32 words, aligned for reading back as u64.
+        #[repr(C, align(8))]
+        struct AlignedBuffer([u32; NUM_WORDS_32]);
+        let mut buffer = Box::new(AlignedBuffer([0u32; NUM_WORDS_32]));
+        let ptr = buffer.0.as_mut_ptr() as usize;
 
         let start_signal = Arc::new(AtomicBool::new(false));
 
@@ -212,6 +239,10 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
             let u32_ptr = ptr as *mut u32;
             for d in 0..NUM_WORDS_64 {
                 let pattern: u32 = 0xAAAA_0000 | ((trial * 256 + d) as u32 & 0xFFFF);
+                // SAFETY: The boxed buffer remains alive and at a fixed address until the main
+                // thread joins both workers. `d < NUM_WORDS_64`, so `d * 2` is an aligned,
+                // in-bounds index into the 256-element buffer. This thread writes only even
+                // indices, while the other thread writes only odd indices.
                 unsafe {
                     std::ptr::write(u32_ptr.add(d * 2), pattern);
                 }
@@ -227,6 +258,10 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
             let u32_ptr = ptr as *mut u32;
             for d in 0..NUM_WORDS_64 {
                 let pattern: u32 = 0x5555_0000 | (((trial * 256 + d) ^ 0xFFFF) as u32 & 0xFFFF);
+                // SAFETY: The boxed buffer remains alive and at a fixed address until the main
+                // thread joins both workers. `d < NUM_WORDS_64`, so `d * 2 + 1` is an aligned,
+                // in-bounds index into the 256-element buffer. This thread writes only odd
+                // indices, while the other thread writes only even indices.
                 unsafe {
                     std::ptr::write(u32_ptr.add(d * 2 + 1), pattern);
                 }
@@ -239,8 +274,12 @@ fn test_concurrent_disjoint_word_write_race_freedom() {
         t1.join().unwrap();
 
         // Verify that the resulting buffer as u64 words contains exactly the combined patterns
+        // SAFETY: Both worker threads have been joined, so all 256 `u32` elements are
+        // initialized and no concurrent writes remain. The buffer is 8-byte aligned by its
+        // wrapper and contains exactly 128 `u64` values without padding; every bit pattern is
+        // valid for `u64`, and the slice borrows the live buffer.
         let u64_slice: &[u64] =
-            unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u64, NUM_WORDS_64) };
+            unsafe { std::slice::from_raw_parts(buffer.0.as_ptr() as *const u64, NUM_WORDS_64) };
 
         for d in 0..NUM_WORDS_64 {
             let expected_lo = (0xAAAA_0000 | ((trial * 256 + d) as u32 & 0xFFFF)) as u64;

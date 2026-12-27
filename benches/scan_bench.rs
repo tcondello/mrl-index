@@ -1,3 +1,4 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
 use criterion::{criterion_group, criterion_main, Criterion};
 use mrl_index::block::source;
 use mrl_index::config::{EngineConfig, StrataDepth};

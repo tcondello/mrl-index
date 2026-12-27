@@ -1,4 +1,5 @@
 //! Adversarial malformed-index hardening tests for Issue #60.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
