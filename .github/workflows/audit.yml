@@ -24,6 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
+        id: install
         env:
           CARGO_AUDIT_VERSION: "0.23.0"
           CARGO_AUDIT_SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
@@ -39,3 +40,16 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Audit locked dependencies
         run: cargo audit --file Cargo.lock
+      - name: Audit standalone crates
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          status=0
+          for crate in python benchmarks; do
+            echo "Auditing $crate"
+            if cargo generate-lockfile --manifest-path "$crate/Cargo.toml"; then
+              cargo audit --no-fetch --file "$crate/Cargo.lock" || status=1
+            else
+              status=1
+            fi
+          done
+          exit "$status"
