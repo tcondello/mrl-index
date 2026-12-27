@@ -474,6 +474,17 @@ impl MrlDatabase {
         Ok(self.live.compact_delta()?)
     }
 
+    /// Compact buffered delta rows into a new isolated generation directory (`gen_<id>/`)
+    /// and atomically flip `generation.json`.
+    pub fn compact_generational(&mut self) -> Result<CompactStats, DbError> {
+        Ok(self.live.compact_delta_generational()?)
+    }
+
+    /// Currently active main-slab generation (`0` = legacy root directory, `>= 1` = `gen_XXXXXX/`).
+    pub fn active_generation(&self) -> u64 {
+        self.live.active_generation
+    }
+
     /// Search with a precomputed query embedding, returning ranked [`SearchHit`]s and timings.
     pub fn search(&self, query: &[f32], opts: SearchOpts) -> Result<SearchResult, DbError> {
         let expected = self.dims();
@@ -634,14 +645,24 @@ impl ConcurrentMrlDatabase {
                         st.in_progress = true;
                     }
 
-                    let res = {
-                        let mut db = worker_inner.write();
+                    // Phase 1 (short read lock): snapshot delta + main slab metadata.
+                    let snapshot = {
+                        let db = worker_inner.read();
                         if db.delta_len() > 0 {
-                            Some(db.compact())
+                            db.live().prepare_compaction_snapshot()
                         } else {
                             None
                         }
                     };
+
+                    // Phase 2 (100% lock-free): build gen_<id>/ slab + COW stage2.bin on disk.
+                    // Phase 3 (short write lock): reconcile concurrent deletes, flip generation.json, swap slab.
+                    let res = snapshot.map(|snap| {
+                        LiveIvfIndex::build_compacted_generation(snap).and_then(|prepared| {
+                            let mut db = worker_inner.write();
+                            db.live_mut().commit_prepared_generation(prepared)
+                        })
+                    });
 
                     {
                         let mut st = lock.lock();
@@ -720,6 +741,11 @@ impl ConcurrentMrlDatabase {
 
     pub fn compact_threshold(&self) -> usize {
         self.compact_threshold
+    }
+
+    /// Currently active main-slab generation (`0` = legacy root directory, `>= 1` = `gen_XXXXXX/`).
+    pub fn active_generation(&self) -> u64 {
+        self.inner.read().active_generation()
     }
 
     pub fn fetch_text(&self, id: u64) -> Result<Option<String>, DbError> {
@@ -1155,6 +1181,12 @@ mod tests {
         }
         assert_eq!(cdb.delta_len(), 0);
         assert_eq!(cdb.len(), n + 12);
+        assert!(
+            cdb.active_generation() >= 1,
+            "expected generation-isolated compaction to advance active_generation, got {}",
+            cdb.active_generation()
+        );
+        assert!(dir.path().join("generation.json").exists());
 
         // Verify all 12 newly compacted docs are searchable and persist across reopen.
         let last_q = &extras[11 * dims..12 * dims];
@@ -1172,8 +1204,10 @@ mod tests {
         assert_eq!(res.hits[0].id, (n + 11) as u64);
         assert_eq!(res.hits[0].text.as_deref(), Some("streamed doc 11"));
 
+        let expected_gen = cdb.active_generation();
         drop(cdb);
         let reopened = MrlDatabase::open(dir.path()).unwrap();
+        assert_eq!(reopened.active_generation(), expected_gen);
         assert_eq!(reopened.len(), n + 12);
         assert_eq!(reopened.delta_len(), 0);
         assert_eq!(

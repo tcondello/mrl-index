@@ -392,6 +392,50 @@ impl DeltaBuffer {
         Ok(dropped)
     }
 
+    /// Remove only the delta rows in `compacted_ids` and external tombstones in
+    /// `compacted_ext_tombstones` after a generation-isolated compaction commits,
+    /// preserving any newer inserts or tombstones that arrived concurrently.
+    pub fn prune_compacted_state(
+        &mut self,
+        compacted_ids: &HashSet<u64>,
+        compacted_ext_tombstones: &HashSet<u64>,
+    ) -> Result<usize, DeltaError> {
+        let mut dropped = 0usize;
+        if !compacted_ids.is_empty() && !self.is_empty() {
+            let to_drop: Vec<u64> = self
+                .slot_ids
+                .iter()
+                .copied()
+                .filter(|&id| id != u64::MAX && compacted_ids.contains(&id))
+                .chain(
+                    self.open_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| compacted_ids.contains(id)),
+                )
+                .collect();
+            for id in to_drop {
+                if self.tombstone_in_memory(id) {
+                    dropped += 1;
+                }
+            }
+        }
+        let mut ext_changed = false;
+        if !compacted_ext_tombstones.is_empty() && !self.external_tombstones.is_empty() {
+            let before = self.external_tombstones.len();
+            self.external_tombstones
+                .retain(|id| !compacted_ext_tombstones.contains(id));
+            ext_changed = self.external_tombstones.len() != before;
+        }
+        if self.len == 0 && self.external_tombstones.is_empty() {
+            // Reclaim all tombstoned block/embedding memory once delta is completely drained.
+            self.clear_atomic()?;
+        } else if dropped > 0 || ext_changed {
+            self.rewrite_wal_atomic()?;
+        }
+        Ok(dropped)
+    }
+
     fn rewrite_wal_atomic(&mut self) -> Result<(), DeltaError> {
         let tmp_path = self.dir.join("delta.wal.tmp");
         let wal_path = self.dir.join("delta.wal");

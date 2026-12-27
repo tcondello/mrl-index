@@ -5,8 +5,11 @@
 //! [`crate::ivf::assign_centroids_auto_batch`] and appends them into cluster slabs.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
 
 use crate::block::{source, PaxBlock64, VECTORS_PER_BLOCK};
 use crate::config::EngineConfig;
@@ -20,6 +23,87 @@ use crate::quantize::encode_block_with_fit;
 use crate::rotation::OrthogonalRotation;
 use crate::scan::{scan_blocks_into_filtered, BlockFilter, ScoredHit, Shortlist};
 use crate::stage2::{Stage2Bits, Stage2Store};
+
+/// Atomic generation pointer file written at the root of an index directory when
+/// generation-isolated compaction (`gen_<id>/`) is active.
+pub const GENERATION_MANIFEST_FILE: &str = "generation.json";
+
+/// On-disk atomic pointer to the currently active immutable main-slab generation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenerationManifest {
+    pub version: u32,
+    pub active_gen: u64,
+    pub gen_dir: String,
+}
+
+/// Canonical subdirectory name for a generation ID (`gen_000001`, ...).
+pub fn generation_dir_name(gen_id: u64) -> String {
+    format!("gen_{gen_id:06}")
+}
+
+fn load_generation_manifest(dir: &Path) -> Result<Option<GenerationManifest>, LiveIvfError> {
+    let path = dir.join(GENERATION_MANIFEST_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path)?;
+    let manifest: GenerationManifest = serde_json::from_slice(&bytes)
+        .map_err(|e| LiveIvfError::Msg(format!("parse {}: {e}", path.display())))?;
+    if manifest.version != 1 || manifest.gen_dir.is_empty() {
+        return Err(LiveIvfError::Msg(format!(
+            "unsupported generation manifest in {}: version={}, gen_dir='{}'",
+            path.display(),
+            manifest.version,
+            manifest.gen_dir
+        )));
+    }
+    Ok(Some(manifest))
+}
+
+fn write_generation_manifest_atomic(
+    dir: &Path,
+    manifest: &GenerationManifest,
+) -> Result<(), LiveIvfError> {
+    let tmp_path = dir.join(format!("{GENERATION_MANIFEST_FILE}.tmp"));
+    let final_path = dir.join(GENERATION_MANIFEST_FILE);
+    let payload = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| LiveIvfError::Msg(format!("serialize generation manifest: {e}")))?;
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, &final_path)?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Best-effort cleanup of superseded or orphaned `gen_*` directories.
+/// Safe on POSIX even if an active reader still holds an open FD on a previous generation's
+/// `stage2.bin`, because unlinked inodes remain readable until the last FD closes.
+pub fn gc_stale_generations(dir: &Path, keep_gen_dir: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("gen_") {
+            continue;
+        }
+        if keep_gen_dir == Some(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveIvfError {
@@ -45,19 +129,29 @@ pub struct LiveIvfIndex {
     pub rotation: OrthogonalRotation,
     /// Next corpus-row id for inserts.
     pub next_id: u64,
+    /// Active immutable main-slab generation (`0` = legacy root directory layout, `>= 1` = `gen_XXXXXX/`).
+    pub active_generation: u64,
 }
 
 impl LiveIvfIndex {
     /// Load IVF (`blocks.bin` + `ivf.json`), mandatory `rotation.f32`, optional `stage2.bin`,
-    /// and delta under `dir`.
+    /// and delta under `dir`. Supports both legacy root-level slabs and generation-isolated
+    /// `gen_<id>/` slabs pointed to by `generation.json`.
     pub fn open(
         dir: impl AsRef<Path>,
         mut config: EngineConfig,
         eden: EdenFit,
     ) -> Result<Self, LiveIvfError> {
         let dir = dir.as_ref().to_path_buf();
-        let (mut blocks, mut ivf) = if dir.join("ivf.json").exists() {
-            crate::ivf::load_ivf_index(&dir)?
+        let manifest = load_generation_manifest(&dir)?;
+        let (slab_dir, active_generation) = match &manifest {
+            Some(m) => (dir.join(&m.gen_dir), m.active_gen),
+            None => (dir.clone(), 0),
+        };
+        gc_stale_generations(&dir, manifest.as_ref().map(|m| m.gen_dir.as_str()));
+
+        let (mut blocks, mut ivf) = if slab_dir.join("ivf.json").exists() {
+            crate::ivf::load_ivf_index(&slab_dir)?
         } else {
             (
                 Vec::new(),
@@ -72,7 +166,7 @@ impl LiveIvfIndex {
             config.embed_dims
         };
         let stage2 = if config.stage2_rerank {
-            let p = dir.join("stage2.bin");
+            let p = slab_dir.join("stage2.bin");
             if p.exists() {
                 Some(Stage2Store::open_with_mode(
                     p,
@@ -179,6 +273,7 @@ impl LiveIvfIndex {
             eden,
             rotation,
             next_id,
+            active_generation,
         })
     }
 
@@ -216,6 +311,7 @@ impl LiveIvfIndex {
             eden,
             rotation,
             next_id: 0,
+            active_generation: 0,
         })
     }
 
@@ -982,40 +1078,406 @@ impl LiveIvfIndex {
 
     fn repack_blocks_by_cluster(&mut self) {
         let nlist = self.ivf.nlist;
-        let mut buckets: Vec<Vec<(PaxBlock64, [u32; VECTORS_PER_BLOCK])>> = vec![Vec::new(); nlist];
-        for (bi, block) in self.blocks.iter().enumerate() {
-            let c = block.header.coarse_cluster_id as usize;
-            if c >= nlist {
-                continue;
-            }
-            let mut slots = [u32::MAX; VECTORS_PER_BLOCK];
-            let base = bi * VECTORS_PER_BLOCK;
-            for s in 0..VECTORS_PER_BLOCK {
-                if let Some(&r) = self.ivf.row_perm.get(base + s) {
-                    slots[s] = r;
-                }
-            }
-            buckets[c].push((*block, slots));
-        }
-        let mut new_blocks = Vec::new();
-        let mut new_perm = Vec::new();
-        let mut ranges = Vec::with_capacity(nlist);
-        for bucket in buckets {
-            let start = new_blocks.len() as u32;
-            for (b, slots) in bucket {
-                new_blocks.push(b);
-                new_perm.extend_from_slice(&slots);
-            }
-            ranges.push((start, new_blocks.len() as u32));
-        }
+        let (new_blocks, new_perm, ranges) =
+            repack_blocks_by_cluster_parts(&self.blocks, &self.ivf.row_perm, nlist);
         self.blocks = new_blocks;
         self.ivf.row_perm = new_perm;
         self.ivf.cluster_ranges = ranges;
     }
 
+    /// Directory holding the currently active main slab (`dir/` for legacy gen 0,
+    /// `dir/gen_XXXXXX/` for generation-isolated slabs).
+    pub fn active_slab_dir(&self) -> PathBuf {
+        if self.active_generation == 0 {
+            self.dir.clone()
+        } else {
+            self.dir.join(generation_dir_name(self.active_generation))
+        }
+    }
+
     pub fn save_main(&self) -> Result<(), LiveIvfError> {
-        crate::ivf::save_ivf_index(&self.dir, &self.blocks, &self.ivf)?;
+        let target = self.active_slab_dir();
+        crate::ivf::save_ivf_index(&target, &self.blocks, &self.ivf)?;
         Ok(())
+    }
+
+    /// Phase 1 of generation-isolated compaction (requires only a short `&self` read lock).
+    ///
+    /// Snapshots the current delta buffer and main-slab metadata so Phase 2
+    /// ([`Self::build_compacted_generation`]) can execute centroid assignment, `PaxBlock64`
+    /// encoding, Stage-2 copy-on-write append, and disk fsyncs completely lock-free while
+    /// concurrent `search()` and `add()` calls proceed unblocked.
+    pub fn prepare_compaction_snapshot(&self) -> Option<CompactionSnapshot> {
+        let (delta_ids, delta_embs, delta_ts, delta_src) = self.delta.live_rows_with_meta();
+        let ext_tombstones = self.delta.external_tombstones().to_vec();
+        if delta_ids.is_empty() && ext_tombstones.is_empty() && self.ivf.next_id >= self.next_id {
+            return None;
+        }
+        Some(CompactionSnapshot {
+            dir: self.dir.clone(),
+            base_gen: self.active_generation,
+            config: self.config.clone(),
+            dims: self.dims,
+            blocks: self.blocks.clone(),
+            ivf: self.ivf.clone(),
+            eden: self.eden.clone(),
+            rotation: self.rotation.clone(),
+            next_id: self.next_id,
+            base_stage2_path: self.stage2.as_ref().map(|s| s.path().to_path_buf()),
+            base_stage2_bits: self.stage2.as_ref().map(|s| s.meta().bits),
+            base_stage2_n: self.stage2.as_ref().map(|s| s.meta().n).unwrap_or(0),
+            delta_ids,
+            delta_embs,
+            delta_ts,
+            delta_src,
+            ext_tombstones,
+        })
+    }
+
+    /// Phase 2 of generation-isolated compaction (**100% lock-free**, no `&self` held).
+    ///
+    /// Materializes a complete, self-contained immutable main slab (`blocks.bin`, `ivf.json`,
+    /// and optional copy-on-write `stage2.bin`) inside `dir/gen_<next_gen>/` without mutating
+    /// any file currently pinned by active readers.
+    pub fn build_compacted_generation(
+        snapshot: CompactionSnapshot,
+    ) -> Result<PreparedGeneration, LiveIvfError> {
+        let t0 = Instant::now();
+        let gen_id = snapshot.base_gen + 1;
+        let gen_name = generation_dir_name(gen_id);
+        let gen_dir = snapshot.dir.join(&gen_name);
+
+        // Clean any aborted leftover directory from a previous crash before writing.
+        if gen_dir.exists() {
+            std::fs::remove_dir_all(&gen_dir)?;
+        }
+        std::fs::create_dir_all(&gen_dir)?;
+
+        let d = snapshot.dims;
+        let compacted_ids: HashSet<u64> = snapshot.delta_ids.iter().copied().collect();
+        let compacted_ext_tombstones: HashSet<u64> =
+            snapshot.ext_tombstones.iter().copied().collect();
+
+        // Case 1: Bootstrap promotion (ivf.nlist == 0).
+        if snapshot.ivf.nlist == 0 {
+            if snapshot.delta_ids.is_empty() {
+                let mut ivf = snapshot.ivf;
+                ivf.next_id = ivf.next_id.max(snapshot.next_id);
+                crate::ivf::save_ivf_index(&gen_dir, &snapshot.blocks, &ivf)?;
+                return Ok(PreparedGeneration {
+                    base_gen: snapshot.base_gen,
+                    gen_id,
+                    gen_name,
+                    gen_dir,
+                    blocks: snapshot.blocks,
+                    ivf,
+                    stage2: None,
+                    compacted_ids,
+                    compacted_ext_tombstones,
+                    n_compacted: 0,
+                    secs: t0.elapsed().as_secs_f64(),
+                });
+            }
+            let n = snapshot.delta_ids.len();
+            let nlist = snapshot
+                .config
+                .ivf_nlist
+                .filter(|&nl| nl >= 16)
+                .unwrap_or_else(|| ((n as f64).sqrt() as usize).clamp(16, 4096));
+            if !(16..=16_384).contains(&nlist) {
+                return Err(LiveIvfError::Msg(format!(
+                    "build_compacted_generation nlist {nlist} out of range"
+                )));
+            }
+            let encoder = crate::encoder::EdenPrefixEncoder::new(d, snapshot.eden.clone());
+            let (blocks, ivf) = crate::ivf::encode_ivf_packed_with_meta_and_opts(
+                &encoder,
+                |i| &snapshot.delta_embs[i * d..(i + 1) * d],
+                n,
+                nlist,
+                d,
+                1,
+                Some(&snapshot.delta_ts),
+                Some(&snapshot.delta_src),
+                source::DOC,
+                crate::ivf::FitEmeansOpts::from_engine(&snapshot.config),
+            );
+            let mut remapped = ivf;
+            for slot in remapped.row_perm.iter_mut() {
+                if *slot != u32::MAX {
+                    *slot = snapshot.delta_ids[*slot as usize] as u32;
+                }
+            }
+            let max_id = snapshot.delta_ids.iter().copied().max().unwrap_or(0);
+            remapped.next_id = snapshot.next_id.max(max_id + 1);
+
+            let new_stage2 = if snapshot.config.stage2_rerank {
+                let bits = Stage2Bits::from_u8(snapshot.config.stage2_bits).ok_or_else(|| {
+                    LiveIvfError::Msg(format!("bad stage2 bits {}", snapshot.config.stage2_bits))
+                })?;
+                let total_slots = max_id as usize + 1;
+                let mut id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+                for (idx, &id) in snapshot.delta_ids.iter().enumerate() {
+                    id_to_idx.insert(id as usize, idx);
+                }
+                let zero = vec![0.0f32; d];
+                let path = gen_dir.join("stage2.bin");
+                let s2_dims = snapshot.config.resolve_stage2_dims(&snapshot.rotation);
+                let _built = Stage2Store::build_from_f32_with_dims(
+                    &path,
+                    |slot| match id_to_idx.get(&slot) {
+                        Some(&idx) => &snapshot.delta_embs[idx * d..(idx + 1) * d],
+                        None => &zero,
+                    },
+                    total_slots,
+                    d,
+                    Some(s2_dims),
+                    snapshot.config.stage2_quant_mode,
+                    bits,
+                )?;
+                Some(Stage2Store::open_with_mode(
+                    &path,
+                    snapshot.config.stage2_io_mode,
+                    snapshot.config.stage2_auto_mmap_bytes,
+                )?)
+            } else {
+                None
+            };
+
+            crate::ivf::save_ivf_index(&gen_dir, &blocks, &remapped)?;
+            let n_compacted = remapped.row_perm.iter().filter(|&&r| r != u32::MAX).count();
+            return Ok(PreparedGeneration {
+                base_gen: snapshot.base_gen,
+                gen_id,
+                gen_name,
+                gen_dir,
+                blocks,
+                ivf: remapped,
+                stage2: new_stage2,
+                compacted_ids,
+                compacted_ext_tombstones,
+                n_compacted,
+                secs: t0.elapsed().as_secs_f64(),
+            });
+        }
+
+        // Case 2: Incremental delta promotion into existing IVF clusters.
+        let mut blocks = snapshot.blocks;
+        let mut ivf = snapshot.ivf;
+        let n = snapshot.delta_ids.len();
+        let nlist = ivf.nlist;
+
+        let new_stage2 = if snapshot.config.stage2_rerank {
+            if let (Some(base_path), Some(bits)) =
+                (&snapshot.base_stage2_path, snapshot.base_stage2_bits)
+            {
+                let dst_path = gen_dir.join("stage2.bin");
+                // Copy-on-write into the isolated generation directory so the prior generation's
+                // open FD / mmap pinned by concurrent readers is never mutated in place.
+                std::fs::copy(base_path, &dst_path)?;
+                let mut s2 = Stage2Store::open_with_mode(
+                    &dst_path,
+                    snapshot.config.stage2_io_mode,
+                    snapshot.config.stage2_auto_mmap_bytes,
+                )?;
+                if n > 0 {
+                    let expected_start = snapshot.base_stage2_n as u64;
+                    if snapshot.delta_ids.iter().all(|&id| id >= expected_start) {
+                        let max_id = snapshot.delta_ids.iter().copied().max().unwrap();
+                        let n_append = (max_id - expected_start) as usize + 1;
+                        let mut off_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+                        for (idx, &id) in snapshot.delta_ids.iter().enumerate() {
+                            off_to_idx.insert((id - expected_start) as usize, idx);
+                        }
+                        let zero = vec![0.0f32; d];
+                        s2.append_rows(
+                            |off| match off_to_idx.get(&off) {
+                                Some(&idx) => &snapshot.delta_embs[idx * d..(idx + 1) * d],
+                                None => &zero,
+                            },
+                            n_append,
+                            bits,
+                        )?;
+                    }
+                }
+                Some(s2)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if n > 0 {
+            let mut assigns = vec![0u16; n];
+            let mut i = 0;
+            while i < n {
+                let bsz = (n - i).min(ASSIGN_BATCH);
+                let batch = &snapshot.delta_embs[i * d..(i + bsz) * d];
+                let a = assign_centroids_auto_batch(
+                    batch,
+                    bsz,
+                    d,
+                    &ivf.centroids,
+                    &ivf.centroids_mrl,
+                    nlist,
+                    ivf.omeans.as_ref(),
+                    snapshot.config.omeans_probe_cells.max(1),
+                );
+                assigns[i..i + bsz].copy_from_slice(&a);
+                i += bsz;
+            }
+
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nlist];
+            for (j, &c) in assigns.iter().enumerate() {
+                buckets[c as usize].push(j);
+            }
+
+            for (c, bucket) in buckets.iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                for chunk in bucket.chunks(VECTORS_PER_BLOCK) {
+                    let mut refs: Vec<&[f32]> = Vec::with_capacity(chunk.len());
+                    let mut ts = Vec::with_capacity(chunk.len());
+                    let mut src = Vec::with_capacity(chunk.len());
+                    let mut slot_rows = [u32::MAX; VECTORS_PER_BLOCK];
+                    for (s, &ji) in chunk.iter().enumerate() {
+                        refs.push(&snapshot.delta_embs[ji * d..(ji + 1) * d]);
+                        ts.push(snapshot.delta_ts[ji]);
+                        src.push(snapshot.delta_src[ji]);
+                        slot_rows[s] = snapshot.delta_ids[ji] as u32;
+                    }
+                    let mut block =
+                        encode_block_with_fit(&refs, &ts, &src, d, Some(&snapshot.eden));
+                    block.header.coarse_cluster_id = c as u16;
+                    block.recompute_crc();
+                    blocks.push(block);
+                    ivf.row_perm.extend_from_slice(&slot_rows);
+                }
+            }
+
+            let (new_blocks, new_perm, ranges) =
+                repack_blocks_by_cluster_parts(&blocks, &ivf.row_perm, nlist);
+            blocks = new_blocks;
+            ivf.row_perm = new_perm;
+            ivf.cluster_ranges = ranges;
+        }
+
+        ivf.next_id = ivf.next_id.max(snapshot.next_id);
+        crate::ivf::save_ivf_index(&gen_dir, &blocks, &ivf)?;
+
+        Ok(PreparedGeneration {
+            base_gen: snapshot.base_gen,
+            gen_id,
+            gen_name,
+            gen_dir,
+            blocks,
+            ivf,
+            stage2: new_stage2,
+            compacted_ids,
+            compacted_ext_tombstones,
+            n_compacted: n,
+            secs: t0.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Phase 3 of generation-isolated compaction (short `&mut self` write lock).
+    ///
+    /// Reconciles any concurrent deletes that landed while Phase 2 ran, atomically flips
+    /// `generation.json` to the new generation, swaps the in-memory slab, prunes only the
+    /// compacted IDs from `delta` (preserving any concurrent inserts), and garbage-collects
+    /// superseded `gen_*` directories.
+    pub fn commit_prepared_generation(
+        &mut self,
+        mut prepared: PreparedGeneration,
+    ) -> Result<CompactStats, LiveIvfError> {
+        if self.active_generation != prepared.base_gen {
+            let _ = std::fs::remove_dir_all(&prepared.gen_dir);
+            return Err(LiveIvfError::Msg(format!(
+                "stale compaction generation: expected base_gen={}, active={}",
+                prepared.base_gen, self.active_generation
+            )));
+        }
+
+        // Detect any deletes that occurred concurrently while Phase 2 ran:
+        // 1. Delta rows in `prepared.compacted_ids` that are no longer live in `self.delta`.
+        // 2. New main-slab tombstones added to `self.delta.external_tombstones()`.
+        let (live_delta_ids, _) = self.delta.live_rows();
+        let live_delta_set: HashSet<u64> = live_delta_ids.into_iter().collect();
+        let mut concurrent_tombstones: HashSet<u64> = HashSet::new();
+        for &id in &prepared.compacted_ids {
+            if !live_delta_set.contains(&id) {
+                concurrent_tombstones.insert(id);
+            }
+        }
+        let mut all_baked_ext_tombstones = prepared.compacted_ext_tombstones.clone();
+        for &id in self.delta.external_tombstones() {
+            if !prepared.compacted_ext_tombstones.contains(&id) {
+                concurrent_tombstones.insert(id);
+                all_baked_ext_tombstones.insert(id);
+            }
+        }
+
+        if !concurrent_tombstones.is_empty() && !prepared.ivf.row_perm.is_empty() {
+            let mut touched = false;
+            for (packed, rid) in prepared.ivf.row_perm.iter_mut().enumerate() {
+                if *rid != u32::MAX && concurrent_tombstones.contains(&(*rid as u64)) {
+                    *rid = u32::MAX;
+                    let bi = packed / VECTORS_PER_BLOCK;
+                    let slot = packed % VECTORS_PER_BLOCK;
+                    if let Some(b) = prepared.blocks.get_mut(bi) {
+                        b.set_tombstone(slot);
+                    }
+                    touched = true;
+                }
+            }
+            if touched {
+                crate::ivf::save_ivf_index(&prepared.gen_dir, &prepared.blocks, &prepared.ivf)?;
+            }
+        }
+
+        prepared.ivf.next_id = prepared.ivf.next_id.max(self.next_id);
+
+        // Atomic generation flip BEFORE pruning delta WAL (crash-safe).
+        let manifest = GenerationManifest {
+            version: 1,
+            active_gen: prepared.gen_id,
+            gen_dir: prepared.gen_name.clone(),
+        };
+        write_generation_manifest_atomic(&self.dir, &manifest)?;
+
+        // Swap in-memory slab to the newly committed generation.
+        self.blocks = prepared.blocks;
+        self.ivf = prepared.ivf;
+        self.stage2 = prepared.stage2;
+        self.active_generation = prepared.gen_id;
+
+        // Prune ONLY the compacted rows/tombstones, keeping any concurrent inserts intact.
+        self.delta
+            .prune_compacted_state(&prepared.compacted_ids, &all_baked_ext_tombstones)?;
+
+        // Best-effort cleanup of superseded generation directories.
+        gc_stale_generations(&self.dir, Some(&prepared.gen_name));
+
+        Ok(CompactStats {
+            n_compacted: prepared.n_compacted,
+            secs: prepared.secs,
+        })
+    }
+
+    /// Convenience single-threaded wrapper running all three phases of generation-isolated
+    /// compaction (`prepare_compaction_snapshot` → `build_compacted_generation` →
+    /// `commit_prepared_generation`).
+    pub fn compact_delta_generational(&mut self) -> Result<CompactStats, LiveIvfError> {
+        let Some(snapshot) = self.prepare_compaction_snapshot() else {
+            return Ok(CompactStats {
+                n_compacted: 0,
+                secs: 0.0,
+            });
+        };
+        let prepared = Self::build_compacted_generation(snapshot)?;
+        self.commit_prepared_generation(prepared)
     }
 
     /// Run a diagnostic search that records per-stage microsecond timings, probed IVF clusters,
@@ -1141,6 +1603,92 @@ impl LiveIvfIndex {
             total_us,
             ceiling,
         })
+    }
+}
+
+fn repack_blocks_by_cluster_parts(
+    blocks: &[PaxBlock64],
+    row_perm: &[u32],
+    nlist: usize,
+) -> (Vec<PaxBlock64>, Vec<u32>, Vec<(u32, u32)>) {
+    let mut buckets: Vec<Vec<(PaxBlock64, [u32; VECTORS_PER_BLOCK])>> = vec![Vec::new(); nlist];
+    for (bi, block) in blocks.iter().enumerate() {
+        let c = block.header.coarse_cluster_id as usize;
+        if c >= nlist {
+            continue;
+        }
+        let mut slots = [u32::MAX; VECTORS_PER_BLOCK];
+        let base = bi * VECTORS_PER_BLOCK;
+        for (s, slot) in slots.iter_mut().enumerate() {
+            if let Some(&r) = row_perm.get(base + s) {
+                *slot = r;
+            }
+        }
+        buckets[c].push((*block, slots));
+    }
+    let mut new_blocks = Vec::new();
+    let mut new_perm = Vec::new();
+    let mut ranges = Vec::with_capacity(nlist);
+    for bucket in buckets {
+        let start = new_blocks.len() as u32;
+        for (b, slots) in bucket {
+            new_blocks.push(b);
+            new_perm.extend_from_slice(&slots);
+        }
+        ranges.push((start, new_blocks.len() as u32));
+    }
+    (new_blocks, new_perm, ranges)
+}
+
+/// Owned read-only snapshot produced in Phase 1 ([`LiveIvfIndex::prepare_compaction_snapshot`])
+/// so Phase 2 ([`LiveIvfIndex::build_compacted_generation`]) can build the next immutable
+/// generation directory (`gen_<id>/`) completely lock-free.
+pub struct CompactionSnapshot {
+    dir: PathBuf,
+    base_gen: u64,
+    config: EngineConfig,
+    dims: usize,
+    blocks: Vec<PaxBlock64>,
+    ivf: IvfIndex,
+    eden: EdenFit,
+    rotation: OrthogonalRotation,
+    next_id: u64,
+    base_stage2_path: Option<PathBuf>,
+    base_stage2_bits: Option<Stage2Bits>,
+    base_stage2_n: usize,
+    delta_ids: Vec<u64>,
+    delta_embs: Vec<f32>,
+    delta_ts: Vec<u32>,
+    delta_src: Vec<u32>,
+    ext_tombstones: Vec<u64>,
+}
+
+/// Materialized next-generation slab built lock-free in Phase 2
+/// ([`LiveIvfIndex::build_compacted_generation`]) and ready for atomic swap in Phase 3
+/// ([`LiveIvfIndex::commit_prepared_generation`]).
+pub struct PreparedGeneration {
+    base_gen: u64,
+    gen_id: u64,
+    gen_name: String,
+    gen_dir: PathBuf,
+    blocks: Vec<PaxBlock64>,
+    ivf: IvfIndex,
+    stage2: Option<Stage2Store>,
+    compacted_ids: HashSet<u64>,
+    compacted_ext_tombstones: HashSet<u64>,
+    n_compacted: usize,
+    secs: f64,
+}
+
+impl PreparedGeneration {
+    /// Target generation ID that will become active upon commit.
+    pub fn gen_id(&self) -> u64 {
+        self.gen_id
+    }
+
+    /// Number of delta vectors promoted into this generation.
+    pub fn n_compacted(&self) -> usize {
+        self.n_compacted
     }
 }
 
@@ -1901,5 +2449,182 @@ mod tests {
         let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
         assert!(reopened.delta.wal_sync_all());
         assert_eq!(reopened.live_count(), 72);
+    }
+
+    #[test]
+    fn generation_isolated_compaction_persists_and_reopens_with_gc() {
+        let dir = tempdir().unwrap();
+        let d = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(d);
+        cfg.stage2_rerank = true;
+        cfg.stage2_bits = 8;
+        cfg.ivf_nlist = Some(16);
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(d),
+        )
+        .unwrap();
+        assert_eq!(live.active_generation, 0);
+
+        let mut vecs = Vec::new();
+        for i in 0..80 {
+            let v = rand_emb(d, 700 + i as u64);
+            live.insert_vector(&v, 100 + i as u32, source::DOC).unwrap();
+            vecs.push(v);
+        }
+
+        // First generational compaction: bootstrap -> gen_000001.
+        let s1 = live.compact_delta_generational().unwrap();
+        assert_eq!(s1.n_compacted, 80);
+        assert_eq!(live.active_generation, 1);
+        assert!(dir.path().join(GENERATION_MANIFEST_FILE).exists());
+        assert!(dir.path().join(generation_dir_name(1)).exists());
+
+        // Second generational compaction: incremental -> gen_000002 (gen_000001 GC'd).
+        for i in 80..96 {
+            let v = rand_emb(d, 700 + i as u64);
+            live.insert_vector(&v, 100 + i as u32, source::DOC).unwrap();
+            vecs.push(v);
+        }
+        let s2 = live.compact_delta_generational().unwrap();
+        assert_eq!(s2.n_compacted, 16);
+        assert_eq!(live.active_generation, 2);
+        assert!(dir.path().join(generation_dir_name(2)).exists());
+        assert!(!dir.path().join(generation_dir_name(1)).exists());
+
+        // Reopen from disk and verify gen_000002 loads with 100% self-match.
+        drop(live);
+        let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        assert_eq!(reopened.active_generation, 2);
+        assert_eq!(reopened.live_count(), 96);
+        for &probe in &[0usize, 42, 85, 95] {
+            let res = reopened.query_vector(&vecs[probe], 16, 64).unwrap();
+            assert_eq!(res.ids[0], probe, "self-match failed for row {probe}");
+        }
+    }
+
+    #[test]
+    fn generation_compaction_preserves_concurrent_inserts_and_reconciles_deletes() {
+        let dir = tempdir().unwrap();
+        let d = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(d);
+        cfg.stage2_rerank = true;
+        cfg.stage2_bits = 8;
+        cfg.ivf_nlist = Some(16);
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(d),
+        )
+        .unwrap();
+
+        let mut vecs = Vec::new();
+        for i in 0..64 {
+            let v = rand_emb(d, 900 + i as u64);
+            live.insert_vector(&v, i as u32, source::DOC).unwrap();
+            vecs.push(v);
+        }
+        live.compact_delta_generational().unwrap();
+        assert_eq!(live.active_generation, 1);
+
+        // Append delta rows 64..72 and take Phase 1 snapshot.
+        for i in 64..72 {
+            let v = rand_emb(d, 900 + i as u64);
+            live.insert_vector(&v, i as u32, source::DOC).unwrap();
+            vecs.push(v);
+        }
+        let snapshot = live.prepare_compaction_snapshot().unwrap();
+
+        // Phase 2 runs lock-free while concurrent writes and deletes land on `live`:
+        let prepared = LiveIvfIndex::build_compacted_generation(snapshot).unwrap();
+
+        // Concurrent inserts 72..76 arriving during Phase 2:
+        for i in 72..76 {
+            let v = rand_emb(d, 900 + i as u64);
+            live.insert_vector(&v, i as u32, source::DOC).unwrap();
+            vecs.push(v);
+        }
+        // Concurrent delete of a delta row inside the snapshot (66) AND a main-slab row (5):
+        assert!(live.tombstone(66).unwrap());
+        assert!(live.tombstone(5).unwrap());
+
+        // Phase 3 commits generation 2 while preserving 72..76 and NOT resurrecting 5 or 66.
+        let stats = live.commit_prepared_generation(prepared).unwrap();
+        assert_eq!(stats.n_compacted, 8);
+        assert_eq!(live.active_generation, 2);
+        assert_eq!(
+            live.delta.len(),
+            4,
+            "concurrent inserts 72..76 must stay in delta"
+        );
+        assert_eq!(live.live_count(), 74);
+
+        // Deleted rows 5 and 66 must NOT appear in queries; concurrent insert 75 MUST appear.
+        let r5 = live.query_vector(&vecs[5], 16, 64).unwrap();
+        assert!(!r5.ids.contains(&5), "main-slab delete 5 resurrected!");
+        let r66 = live.query_vector(&vecs[66], 16, 64).unwrap();
+        assert!(!r66.ids.contains(&66), "delta delete 66 resurrected!");
+        let r75 = live.query_vector(&vecs[75], 16, 64).unwrap();
+        assert_eq!(r75.ids[0], 75, "concurrent insert 75 lost!");
+
+        // Reopen from disk and verify exact durability of concurrent inserts + deletes.
+        drop(live);
+        let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        assert_eq!(reopened.active_generation, 2);
+        assert_eq!(reopened.delta.len(), 4);
+        assert_eq!(reopened.live_count(), 74);
+        assert!(!reopened
+            .query_vector(&vecs[5], 16, 64)
+            .unwrap()
+            .ids
+            .contains(&5));
+        assert!(!reopened
+            .query_vector(&vecs[66], 16, 64)
+            .unwrap()
+            .ids
+            .contains(&66));
+        assert_eq!(reopened.query_vector(&vecs[75], 16, 64).unwrap().ids[0], 75);
+    }
+
+    #[test]
+    fn stale_generation_directory_cleaned_on_open() {
+        let dir = tempdir().unwrap();
+        let d = 384;
+        let eden = EdenFit::default_prefix(1);
+        let mut cfg = unit_cfg(d);
+        cfg.stage2_rerank = false;
+        cfg.ivf_nlist = Some(16);
+
+        let mut live = LiveIvfIndex::create_bootstrap(
+            dir.path(),
+            cfg.clone(),
+            eden.clone(),
+            test_orthogonal(d),
+        )
+        .unwrap();
+        for i in 0..64 {
+            let v = rand_emb(d, 1100 + i as u64);
+            live.insert_vector(&v, i as u32, source::DOC).unwrap();
+        }
+        live.compact_delta_generational().unwrap();
+        drop(live);
+
+        // Simulate an orphaned generation directory left by a crash before manifest flip.
+        let orphan = dir.path().join("gen_000099");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("partial.bin"), b"incomplete").unwrap();
+        assert!(orphan.exists());
+
+        let reopened = LiveIvfIndex::open(dir.path(), cfg, eden).unwrap();
+        assert_eq!(reopened.active_generation, 1);
+        assert!(!orphan.exists(), "orphan gen_000099 should be GC'd on open");
+        assert!(dir.path().join(generation_dir_name(1)).exists());
     }
 }
