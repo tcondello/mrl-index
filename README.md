@@ -210,6 +210,7 @@ Every index is a self-contained directory—copying or downloading the directory
 | `ivf.bin` *(or legacy `ivf.json`)* | Binary IVF / `o-means` centroids, `cluster_ranges`, `row_perm`, and monotonic `next_id` |
 | `stage2.bin` | Auto-rank `Int8` Stage-2 codes (`v2`: `516 B/vec` @ 512-d; opt-in `v3`: 4 KiB page-aligned `512 B/vec`) |
 | `metadata.bin` *(optional)* | Physical-slot-aligned Roaring-bitmap metadata index + opt-in sorted numeric range columns |
+| `index_commit.json` *(transient)* | Recovery journal present only during a multi-file commit or after an interrupted commit |
 | `delta/delta.wal` | CRC32-framed append-only WAL for live inserts and tombstones (`wal_sync_all` opt-in or `sync_delta()`) |
 | `passages/` | Optional native `FSST`-compressed UTF-8 passages (`passages.bin`, `.idx`, `fsst.table`, `manifest.json`) |
 
