@@ -86,11 +86,31 @@ pub enum LiveIvfError {
     Delta(#[from] DeltaError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The caller supplied an invalid argument.
+    #[error("live ivf: {0}")]
+    InvalidInput(String),
+    /// The engine configuration is invalid.
+    #[error("live ivf: {0}")]
+    InvalidConfig(String),
+    /// A vector, batch, or stored structure has incompatible dimensions.
+    #[error("live ivf: {0}")]
+    DimensionMismatch(String),
+    /// Persisted index data is corrupt or inconsistent.
+    #[error("live ivf: {0}")]
+    CorruptData(String),
+    /// The requested operation is not valid for the current index state.
+    #[error("live ivf: {0}")]
+    InvalidState(String),
+    /// Other errors retained for compatibility.
     #[error("live ivf: {0}")]
     Msg(String),
 }
 
 /// IVF main slab + WAL delta + optional Stage-2.
+///
+/// Use the read-only accessors to inspect the index. The public fields remain available for
+/// compatibility with existing low-level callers; modifying them directly can violate the
+/// consistency between the slab, routing table, and metadata.
 pub struct LiveIvfIndex {
     pub dir: PathBuf,
     pub config: EngineConfig,
@@ -118,6 +138,63 @@ pub struct LiveIvfIndex {
     pub delta_meta: Option<MetadataIndex>,
     /// Incremented whenever the main slab is persisted or replaced.
     main_generation: u64,
+}
+
+impl LiveIvfIndex {
+    /// Directory containing this index.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Configuration used by this index.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Embedding dimension.
+    pub fn dims(&self) -> usize {
+        self.dims
+    }
+
+    /// Main IVF block slab.
+    pub fn blocks(&self) -> &[PaxBlock64] {
+        &self.blocks
+    }
+
+    /// IVF routing table.
+    pub fn ivf(&self) -> &IvfIndex {
+        &self.ivf
+    }
+
+    /// Stage-2 reranking store, if enabled and present.
+    pub fn stage2(&self) -> Option<&Stage2Store> {
+        self.stage2.as_ref()
+    }
+
+    /// Uncompacted delta buffer.
+    pub fn delta(&self) -> &DeltaBuffer {
+        &self.delta
+    }
+
+    /// Rotation applied to documents and queries.
+    pub fn rotation(&self) -> &OrthogonalRotation {
+        &self.rotation
+    }
+
+    /// Identifier that will be assigned to the next inserted vector.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Metadata for the main IVF slab.
+    pub fn metadata(&self) -> Option<&MetadataIndex> {
+        self.ivf_meta.as_ref()
+    }
+
+    /// Metadata for uncompacted delta rows.
+    pub fn delta_metadata(&self) -> Option<&MetadataIndex> {
+        self.delta_meta.as_ref()
+    }
 }
 
 impl LiveIvfIndex {
@@ -158,7 +235,7 @@ impl LiveIvfIndex {
             config.embed_dims
         };
         if dims == 0 || dims > crate::ivf::MAX_EMBED_DIMS {
-            return Err(LiveIvfError::Msg(format!(
+            return Err(LiveIvfError::CorruptData(format!(
                 "index dims {dims} out of allowed bounds [1, {}]",
                 crate::ivf::MAX_EMBED_DIMS
             )));
@@ -172,7 +249,7 @@ impl LiveIvfIndex {
                     config.stage2_auto_mmap_bytes,
                 )?;
                 if s2.meta().dims > dims || s2.meta().stage2_dims > dims {
-                    return Err(LiveIvfError::Msg(format!(
+                    return Err(LiveIvfError::CorruptData(format!(
                         "stage2 dims ({}/{}) exceed index dims ({dims})",
                         s2.meta().dims,
                         s2.meta().stage2_dims
@@ -235,7 +312,7 @@ impl LiveIvfIndex {
         let rotation = match OrthogonalRotation::load_dir(&dir)? {
             Some(rot) => {
                 if rot.rows() != dims || rot.cols() != dims {
-                    return Err(LiveIvfError::Msg(format!(
+                    return Err(LiveIvfError::CorruptData(format!(
                         "rotation shape {}x{} != index dims {dims}x{dims}",
                         rot.rows(),
                         rot.cols()
@@ -250,7 +327,7 @@ impl LiveIvfIndex {
                 }
                 #[cfg(not(feature = "ablation"))]
                 {
-                    return Err(LiveIvfError::Msg(format!(
+                    return Err(LiveIvfError::CorruptData(format!(
                         "rotation.f32 missing in {}; mandatory orthogonal SVD rotation is required (fit via OrthogonalRotation::fit_svd_from_sample or pass a pre-computed rotation.f32)",
                         dir.display()
                     )));
@@ -317,7 +394,7 @@ impl LiveIvfIndex {
         std::fs::create_dir_all(&dir)?;
         let dims = config.embed_dims;
         if rotation.rows() != dims {
-            return Err(LiveIvfError::Msg(format!(
+            return Err(LiveIvfError::DimensionMismatch(format!(
                 "rotation rows {} != index dims {}",
                 rotation.rows(),
                 dims
@@ -349,7 +426,7 @@ impl LiveIvfIndex {
     /// Replace and persist an [`OrthogonalRotation`] (`rotation.f32`) in this index directory.
     pub fn with_rotation(mut self, rot: OrthogonalRotation) -> Result<Self, LiveIvfError> {
         if rot.rows() != self.dims {
-            return Err(LiveIvfError::Msg(format!(
+            return Err(LiveIvfError::DimensionMismatch(format!(
                 "rotation rows {} != index dims {}",
                 rot.rows(),
                 self.dims
@@ -399,7 +476,7 @@ impl LiveIvfIndex {
     ) -> Result<u64, LiveIvfError> {
         let expected_in_dims = self.rotation.cols();
         if emb.len() != expected_in_dims {
-            return Err(LiveIvfError::Msg(format!(
+            return Err(LiveIvfError::DimensionMismatch(format!(
                 "emb len {} != {}",
                 emb.len(),
                 expected_in_dims
@@ -435,7 +512,7 @@ impl LiveIvfIndex {
     ) -> Result<Vec<u64>, LiveIvfError> {
         let in_dims = self.rotation.cols();
         if embs.len() != n * in_dims {
-            return Err(LiveIvfError::Msg(format!(
+            return Err(LiveIvfError::DimensionMismatch(format!(
                 "batch len {} != {} * {}",
                 embs.len(),
                 n,
@@ -444,7 +521,7 @@ impl LiveIvfIndex {
         }
         if let Some(ms) = metadata {
             if ms.len() != n {
-                return Err(LiveIvfError::Msg(format!(
+                return Err(LiveIvfError::InvalidInput(format!(
                     "metadata len {} != batch n {}",
                     ms.len(),
                     n
@@ -987,7 +1064,7 @@ impl LiveIvfIndex {
         };
         let query: &[f32] = if already_rotated {
             if query.len() != self.dims {
-                return Err(LiveIvfError::Msg(format!(
+                return Err(LiveIvfError::DimensionMismatch(format!(
                     "rotated query len {} != index dims {}",
                     query.len(),
                     self.dims
@@ -1554,7 +1631,7 @@ impl LiveIvfIndex {
     /// Fit IVF on all live rows (main + delta) and replace the slab.
     pub fn build_ivf(&mut self, nlist: usize, seed: u64) -> Result<(), LiveIvfError> {
         if !(16..=16_384).contains(&nlist) {
-            return Err(LiveIvfError::Msg(format!(
+            return Err(LiveIvfError::InvalidInput(format!(
                 "build_ivf nlist {nlist} out of range"
             )));
         }
@@ -1562,12 +1639,12 @@ impl LiveIvfIndex {
         // bootstrap OR that all live rows are already in delta after a full reload.
         let (ids, embs, ts_vec, src_vec) = self.delta.live_rows_with_meta();
         if self.ivf.nlist > 0 && !self.blocks.is_empty() {
-            return Err(LiveIvfError::Msg(
+            return Err(LiveIvfError::InvalidState(
                 "build_ivf on non-empty IVF requires a fp32 corpus reload; use compact_delta for delta-only promotion".into(),
             ));
         }
         if ids.is_empty() {
-            return Err(LiveIvfError::Msg("build_ivf: no live rows".into()));
+            return Err(LiveIvfError::InvalidState("build_ivf: no live rows".into()));
         }
         let n = ids.len();
         let d = self.dims;
@@ -1598,7 +1675,7 @@ impl LiveIvfIndex {
         // main slab or clearing `delta.wal`, so any failure leaves the WAL intact.
         let new_stage2 = if self.config.stage2_rerank {
             let bits = Stage2Bits::from_u8(self.config.stage2_bits).ok_or_else(|| {
-                LiveIvfError::Msg(format!("bad stage2 bits {}", self.config.stage2_bits))
+                LiveIvfError::InvalidConfig(format!("bad stage2 bits {}", self.config.stage2_bits))
             })?;
             let total_slots = max_id as usize + 1;
             let mut id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
@@ -1754,7 +1831,7 @@ impl LiveIvfIndex {
                 let bits = s2.meta().bits;
                 let expected_start = s2.meta().n as u64;
                 if let Some(&bad_id) = ids.iter().find(|&&id| id < expected_start) {
-                    return Err(LiveIvfError::Msg(format!(
+                    return Err(LiveIvfError::CorruptData(format!(
                         "compact_delta: uncompacted delta id {bad_id} < stage2.meta().n ({expected_start}); rebuild stage2.bin to restore ordinal alignment"
                     )));
                 }
@@ -1996,7 +2073,7 @@ impl LiveIvfIndex {
                     .map(|&idx| plan.ids[idx])
                     .find(|&id| id < expected_start)
                 {
-                    return Err(LiveIvfError::Msg(format!(
+                    return Err(LiveIvfError::CorruptData(format!(
                         "apply_shadow_compaction: uncompacted delta id {bad_id} < stage2.meta().n ({expected_start}); rebuild stage2.bin to restore ordinal alignment"
                     )));
                 }

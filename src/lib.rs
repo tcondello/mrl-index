@@ -6,6 +6,14 @@
 //! - Auto-rank `Int8` Stage-2 quantized refinement (`ParallelPread` default, `0 GiB` extra RAM)
 //! - `FSST` byte-exact passage compression + append-only delta/ring buffer for 0 ms ingest visibility
 
+//! # Public API
+//!
+//! Applications should start with [`MrlDatabase`], [`ConcurrentMrlDatabase`], or
+//! [`IndexBuilder`]. The [`prelude`] module imports the commonly used types.
+//! [`LiveIvfIndex`] is the lower-level vector index. Modules hidden from this documentation
+//! are implementation details or legacy components retained for compatibility; they are not
+//! part of the recommended application API.
+
 #![allow(clippy::needless_range_loop)]
 
 pub mod block;
@@ -16,23 +24,33 @@ pub mod db;
 pub mod delta;
 pub mod eden;
 pub mod embed;
+#[doc(hidden)]
 pub mod encoder;
+#[doc(hidden)]
 pub mod engine;
 #[cfg(feature = "embed-gemma")]
 pub mod gemma_embed;
+#[doc(hidden)]
 pub mod geometry;
 pub mod ivf;
 pub mod live_ivf;
+#[doc(hidden)]
 pub mod lowprec;
 pub mod metadata;
 pub mod passage;
+#[doc(hidden)]
 pub mod pipeline;
+#[doc(hidden)]
 pub mod quantize;
+#[doc(hidden)]
 pub mod rerank;
+#[doc(hidden)]
 pub mod ring;
+#[doc(hidden)]
 pub mod rotate;
 pub mod rotation;
 pub mod scan;
+#[doc(hidden)]
 pub mod segment;
 pub mod stage2;
 
@@ -53,6 +71,7 @@ pub use encoder::EdenDualEncoder;
 pub use encoder::{
     AugmentedEncoder, EdenPrefixEncoder, Encoder, FusedPackedEncoder, QuantizeEncoder,
 };
+#[doc(hidden)]
 #[allow(deprecated)]
 pub use engine::{EngineError, IndexEngine, QueryResult, QueryStats};
 #[cfg(feature = "embed-gemma")]
@@ -84,3 +103,12 @@ pub use stage2::{
     stage2_v3_aligned_stride, Stage2Bits, Stage2Fp16Store, Stage2Meta, Stage2QuantMode,
     Stage2Store, STAGE2_V3_BIT8_512B_DIMS, STAGE2_V3_HEADER_BYTES, STAGE2_VERSION_V3,
 };
+
+/// Commonly used types for building, opening, and querying an index.
+pub mod prelude {
+    pub use crate::{
+        ConcurrentMrlDatabase, DbError, EmbedInput, EngineConfig, FilterExpr, IndexBuilder,
+        MetadataDoc, MetadataValue, MrlDatabase, SearchHit, SearchOpts, SearchResult,
+        VectorEmbedder,
+    };
+}
