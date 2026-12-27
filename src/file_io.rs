@@ -161,7 +161,6 @@ mod fallback {
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
-
     }
 }
 
