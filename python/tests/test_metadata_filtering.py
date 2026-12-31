@@ -69,3 +69,41 @@ def test_python_metadata_filtering_build_add_compact_reopen(tmp_path):
     ids_re, _, texts_re = reopened.search(extra[1], k=5, nprobe=16, filter={"category": "vip"})
     assert ids_re[0] == n + 1
     assert texts_re[0] == "vip one"
+
+
+def test_python_readme_dict_filter_syntax(tmp_path):
+    """Verify the exact dict-based filter syntax shown in README.md."""
+    n, dims = 128, 256
+    vecs = _unit_vecs(n, dims, seed=13)
+    texts = [f"Doc #{i}" for i in range(n)]
+    meta = [
+        {"category": "rust" if i % 2 == 0 else "python", "year": 2024 + (i % 3)}
+        for i in range(n)
+    ]
+    idx = mrl_index.MrlIndex.build(str(tmp_path / "readme_idx"), vecs, texts=texts, nlist=16, metadata=meta)
+
+    ids, scores, hits = idx.search(
+        vecs[6],
+        k=5,
+        nprobe=16,
+        filter={
+            "and": [
+                {"eq": {"field": "category", "value": "rust"}},
+                {"range": {"field": "year", "min": 2025}},
+            ]
+        },
+    )
+    assert len(ids) > 0
+    for i in ids:
+        assert i % 2 == 0
+        assert 2024 + (i % 3) >= 2025
+
+    ids_in, _, _ = idx.search(
+        vecs[2],
+        k=5,
+        nprobe=16,
+        filter={"in": {"field": "year", "values": [2026]}},
+    )
+    assert len(ids_in) > 0
+    assert all(2024 + (i % 3) == 2026 for i in ids_in)
+

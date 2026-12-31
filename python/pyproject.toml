@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "mrl-index"
-version = "0.4.0"
+version = "0.5.0"
 description = "Local-first Matryoshka vector retrieval engine (PaxBlock64 v2 FastScan + Int8 Stage-2 + FSST)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -22,7 +22,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/tcondello/mrl-index-rust-vector"
+Repository = "https://github.com/tcondello/mrl-index"
 
 [tool.maturin]
 module-name = "mrl_index._mrl_index"

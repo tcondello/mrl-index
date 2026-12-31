@@ -2,21 +2,25 @@
 
 All notable changes to `mrl-index` are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-31
 
 ### Added
-- Recoverable multi-file commits for `blocks.bin`, `ivf.bin`, and `metadata.bin`.
-- `mrl_index::prelude`, read-only `LiveIvfIndex` accessors, and structured error variants.
-- Parser mutation and property tests, plus coverage-guided fuzz targets in `fuzz/`.
-- Minimum supported Rust version 1.89, Windows file I/O fallbacks, macOS pull-request tests, dependency auditing, and a security reporting policy.
+- **Exact Single-Stage Roaring-Bitmap Metadata Filtering (`src/metadata.rs`, `src/scan/`, `src/live_ivf/`, `src/db.rs`, `python/`):** Composable `FilterExpr` (`Eq`, `In`, `Range`, `And`, `Or`, `Not`) intersected directly with `PaxBlock64`'s 64-bit active mask (`scan_block_masked`), physical-slot-aligned `metadata.bin` persistence with CRC32 verification, **3-regime selectivity-adaptive routing** (direct Stage-2 bypass, IVF bypass, masked IVF scan), zero RAM/latency overhead when unfiltered, Python `metadata`/`filter` bindings (supporting both dict and list syntax), and `filtered_bench.rs`.
+- **Binary `ivf.bin` Sidecar & `mmap` `blocks.bin` (`src/ivf/`, `src/live_ivf/`):** Versioned `IVF1` binary sidecar with CRC32 verification (transparently falling back to legacy `ivf.json`) and `MAP_PRIVATE` copy-on-write `BlockSlab` for sub-20 ms index open.
+- **Runtime-Dispatched AVX-512 Stage-2 `Int8` Kernel (`src/stage2/scoring.rs`):** 32-lane `dot_f32_u8_avx512` with 16-lane/scalar tails and hoisted `OnceLock` dispatch (`AVX-512 → AVX2+FMA → NEON → scalar`).
+- **Recoverable Multi-File Commits & Open-Source Hardening (`src/commit.rs`, `src/file_io.rs`, `SECURITY.md`, `fuzz/`):** Journaled commits for `blocks.bin`, `ivf.bin`, and `metadata.bin` with parent-dir `fsync`, `mrl_index::prelude`, read-only `LiveIvfIndex` accessors, structured error variants, parser mutation/property tests, fuzz targets, MSRV `1.89`, Windows file I/O fallbacks + CI, macOS PR tests, and `cargo-audit` workflow.
 
-### Changed
-- Compaction copies each block once and maps the saved slab afterward.
-- Background compaction prepares and writes the compacted slab before taking the write lock.
-- Large core modules are divided into submodules, and unsafe blocks require safety comments.
+### Security & Durability
+- **Untrusted-Index Loader Hardening (`src/passage.rs`, `src/rotation.rs`, `src/stage2/`, `src/ivf/`, `src/metadata.rs`, `src/db.rs`):** Path confinement on `dict_file`, bounded pre-allocation checks across passage/rotation/Stage-2/IVF/metadata loaders, non-canonical Roaring bitmap normalization on load, cross-file shape validation, optional `PaxBlock64` CRC32 verification (`open_verified`), and read-only `PassageStore` fallback.
+- **Delta WAL & Compaction Hardening (`src/delta.rs`, `src/live_ivf/`, `src/db.rs`):** Rejects truncated WAL headers, skips unnecessary WAL rewrites on clean reopen with parent-dir `fsync`, makes `compact_delta` rollback-safe, and returns `Ok(None)` from `MrlDatabase::fetch_text` for tombstoned IDs.
+
+### Performance
+- **Stage-2 Read Coalescing & Query Scratch (`src/stage2/`, `src/live_ivf/`, `src/scan/`):** Coalesces adjacent/near-adjacent Stage-2 `pread` rows (`<= 2` row gap, `<= 64 KiB` span), adds a zero-Rayon `1T` sequential fast path, propagates fallible `std::io::Result` instead of `.expect()` panics, hoists CPU feature detection via `OnceLock`, and reuses thread-local `QueryScratch` buffers without cloning `EngineConfig`.
+- **Chunked `build_from_slice`, Lazy `O(1)` Reverse ID Map & Shadow Compaction (`src/builder.rs`, `src/live_ivf/`, `src/db.rs`):** Bounded-RAM chunked Pass-1/Pass-2 `build_from_slice`, lazily populated reverse ID map (`0 B` read-only Query RAM), and lock-free shadow background compaction in `ConcurrentMrlDatabase`.
+- **Cached Delta Open Block & `O(1)` Lookup (`src/delta.rs`):** Lazily caches the encoded open `PaxBlock64` and indexes delta rows by `HashMap<u64, DeltaLoc>`.
 
 ### Fixed
-- Metadata loading rejects counts and lengths that exceed the available file data.
+- **Python Bindings & Packaging:** Updated `py_to_filter_expr` to accept both dict and list filter syntax (matching `README.md`), completed `python/mrl_index/__init__.pyi` stubs (`build_from_files`, `delete`, `compact`, `explain_search`), refreshed `python/README.md`, and updated yanked `serde` / `pin-project-lite` entries in `Cargo.lock`.
 
 ## [0.4.0] - 2026-12-24
 

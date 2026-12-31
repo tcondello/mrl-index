@@ -1,11 +1,11 @@
 [package]
 name = "mrl_index"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Local-first bitplane-transposed vector retrieval engine (mrl-index)"
 license = "MIT"
-repository = "https://github.com/tcondello/mrl-index-rust-vector"
+repository = "https://github.com/tcondello/mrl-index"
 readme = "README.md"
 keywords = ["vector-search", "rag", "bitplane", "ann", "retrieval"]
 categories = ["database-implementations", "science"]

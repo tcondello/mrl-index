@@ -1,4 +1,4 @@
-# AGENTS.md — Repository Contract for `mrl-index-rust-vector`
+# AGENTS.md — Repository Contract for `mrl-index`
 
 This document defines the architectural invariants, locked defaults, and workflow rules for contributors and coding agents working on this repository.
 
