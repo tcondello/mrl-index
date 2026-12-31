@@ -22,7 +22,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/tcondello/mrl-index-rust-vector"
+Repository = "https://github.com/tcondello/mrl-index"
 
 [tool.maturin]
 module-name = "mrl_index._mrl_index"

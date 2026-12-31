@@ -51,4 +51,4 @@ idx = MrlIndex.build_from_files(
 )
 ```
 
-For full benchmarks, architecture details, and Rust API documentation, see the [mrl-index repository](https://github.com/tcondello/mrl-index-rust-vector).
+For full benchmarks, architecture details, and Rust API documentation, see the [mrl-index repository](https://github.com/tcondello/mrl-index).

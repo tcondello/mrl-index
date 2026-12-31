@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report suspected security vulnerabilities in `mrl-index` privately through [GitHub private vulnerability reporting](https://github.com/tcondello/mrl-index-rust-vector/security/advisories/new). You can also open the repository's **Security** tab and select **Report a vulnerability**.
+Please report suspected security vulnerabilities in `mrl-index` privately through [GitHub private vulnerability reporting](https://github.com/tcondello/mrl-index/security/advisories/new). You can also open the repository's **Security** tab and select **Report a vulnerability**.
 
 Do not disclose vulnerability details in public GitHub issues, pull requests, or discussions before a fix is available.
 

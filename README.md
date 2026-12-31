@@ -2,10 +2,10 @@
 
 Local-first **bitplane-transposed** vector, metadata, and text retrieval engine in Rust (with native Python bindings), designed for high-recall disk-backed search across text, image, audio, and multimodal embeddings on laptops and small cloud VMs.
 
-[![CI](https://github.com/tcondello/mrl-index-rust-vector/actions/workflows/ci.yml/badge.svg)](https://github.com/tcondello/mrl-index-rust-vector/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/tcondello/mrl-index-rust-vector)](https://github.com/tcondello/mrl-index-rust-vector/releases)
+[![CI](https://github.com/tcondello/mrl-index/actions/workflows/ci.yml/badge.svg)](https://github.com/tcondello/mrl-index/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tcondello/mrl-index)](https://github.com/tcondello/mrl-index/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index/blob/main/notebooks/colab_quickstart.ipynb)
 [![Hugging Face Dataset](https://img.shields.io/badge/HF%20Index-6.41M%20Wikipedia-yellow?logo=huggingface)](https://huggingface.co/datasets/astr010/enwiki-embeddinggemma2-mrl-index)
 
 ---
@@ -151,7 +151,7 @@ All results below report canonical `k-recall@k`, clean-process **Query RAM** and
 
 ### Table 2 — 6.41M English Wikipedia Live Demo (`< 1 GiB` Query RAM on Free Colab)
 
-> **Try it now:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index-rust-vector/blob/main/notebooks/colab_quickstart.ipynb) (Free 12 GB Runtime) · **Prebuilt Index (`6.61 GiB` total on Hugging Face Hub):** [`astr010/enwiki-embeddinggemma2-mrl-index`](https://huggingface.co/datasets/astr010/enwiki-embeddinggemma2-mrl-index)
+> **Try it now:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tcondello/mrl-index/blob/main/notebooks/colab_quickstart.ipynb) (Free 12 GB Runtime) · **Prebuilt Index (`6.61 GiB` total on Hugging Face Hub):** [`astr010/enwiki-embeddinggemma2-mrl-index`](https://huggingface.co/datasets/astr010/enwiki-embeddinggemma2-mrl-index)
 >
 > **Hardware (Separate Platform from Table 1):** Apple M3 Pro (`12` vCPUs, ARM64 NEON, `36.0 GiB` RAM, macOS) · **Dataset:** `wikimedia/wikipedia` (`20231101.en`, `N = 6,407,418`, `d = 768`, `google/embeddinggemma-2`, `Q = 12` held-out queries, `k = 100`, exact FP32 top-100 ground truth). `mrl-index` and `FAISS` ran `12T` (with `mrl-index` also decompressing all 100 `FSST` UTF-8 Wikipedia passages/query); `kANNolo 0.19.0` ran `1T` native NEON.
 
