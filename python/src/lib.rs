@@ -208,22 +208,56 @@ fn py_to_filter_expr(obj: &Bound<'_, PyAny>) -> PyResult<FilterExpr> {
             .map_err(|_| PyValueError::new_err("filter dict keys must be str"))?;
         match op.as_str() {
             "eq" => {
-                let seq: Vec<Bound<'_, PyAny>> = v_any
-                    .extract()
-                    .map_err(|_| PyValueError::new_err("'eq' expects [field, value]"))?;
+                if let Ok(d) = v_any.cast::<PyDict>() {
+                    let field: String = d
+                        .get_item("field")?
+                        .ok_or_else(|| PyValueError::new_err("'eq' dict requires 'field'"))?
+                        .extract()?;
+                    let val_obj = d
+                        .get_item("value")?
+                        .ok_or_else(|| PyValueError::new_err("'eq' dict requires 'value'"))?;
+                    let value = py_to_metadata_value(&val_obj)?;
+                    return Ok(FilterExpr::Eq { field, value });
+                }
+                let seq: Vec<Bound<'_, PyAny>> = v_any.extract().map_err(|_| {
+                    PyValueError::new_err(
+                        "'eq' expects [field, value] or {\"field\": ..., \"value\": ...}",
+                    )
+                })?;
                 if seq.len() != 2 {
-                    return Err(PyValueError::new_err("'eq' expects [field, value]"));
+                    return Err(PyValueError::new_err(
+                        "'eq' expects [field, value] or {\"field\": ..., \"value\": ...}",
+                    ));
                 }
                 let field: String = seq[0].extract()?;
                 let value = py_to_metadata_value(&seq[1])?;
                 return Ok(FilterExpr::Eq { field, value });
             }
             "in" => {
-                let seq: Vec<Bound<'_, PyAny>> = v_any
-                    .extract()
-                    .map_err(|_| PyValueError::new_err("'in' expects [field, [values...]]"))?;
+                if let Ok(d) = v_any.cast::<PyDict>() {
+                    let field: String = d
+                        .get_item("field")?
+                        .ok_or_else(|| PyValueError::new_err("'in' dict requires 'field'"))?
+                        .extract()?;
+                    let raw_vals: Vec<Bound<'_, PyAny>> = d
+                        .get_item("values")?
+                        .ok_or_else(|| PyValueError::new_err("'in' dict requires 'values'"))?
+                        .extract()?;
+                    let mut values = Vec::with_capacity(raw_vals.len());
+                    for rv in raw_vals {
+                        values.push(py_to_metadata_value(&rv)?);
+                    }
+                    return Ok(FilterExpr::In { field, values });
+                }
+                let seq: Vec<Bound<'_, PyAny>> = v_any.extract().map_err(|_| {
+                    PyValueError::new_err(
+                        "'in' expects [field, [values...]] or {\"field\": ..., \"values\": [...]}",
+                    )
+                })?;
                 if seq.len() != 2 {
-                    return Err(PyValueError::new_err("'in' expects [field, [values...]]"));
+                    return Err(PyValueError::new_err(
+                        "'in' expects [field, [values...]] or {\"field\": ..., \"values\": [...]}",
+                    ));
                 }
                 let field: String = seq[0].extract()?;
                 let raw_vals: Vec<Bound<'_, PyAny>> = seq[1].extract()?;
@@ -234,11 +268,30 @@ fn py_to_filter_expr(obj: &Bound<'_, PyAny>) -> PyResult<FilterExpr> {
                 return Ok(FilterExpr::In { field, values });
             }
             "range" => {
-                let seq: Vec<Bound<'_, PyAny>> = v_any
-                    .extract()
-                    .map_err(|_| PyValueError::new_err("'range' expects [field, min, max]"))?;
+                if let Ok(d) = v_any.cast::<PyDict>() {
+                    let field: String = d
+                        .get_item("field")?
+                        .ok_or_else(|| PyValueError::new_err("'range' dict requires 'field'"))?
+                        .extract()?;
+                    let min: Option<i64> = match d.get_item("min")? {
+                        Some(v) if !v.is_none() => Some(v.extract()?),
+                        _ => None,
+                    };
+                    let max: Option<i64> = match d.get_item("max")? {
+                        Some(v) if !v.is_none() => Some(v.extract()?),
+                        _ => None,
+                    };
+                    return Ok(FilterExpr::Range { field, min, max });
+                }
+                let seq: Vec<Bound<'_, PyAny>> = v_any.extract().map_err(|_| {
+                    PyValueError::new_err(
+                        "'range' expects [field, min, max] or {\"field\": ..., \"min\": ..., \"max\": ...}",
+                    )
+                })?;
                 if seq.len() != 3 {
-                    return Err(PyValueError::new_err("'range' expects [field, min, max]"));
+                    return Err(PyValueError::new_err(
+                        "'range' expects [field, min, max] or {\"field\": ..., \"min\": ..., \"max\": ...}",
+                    ));
                 }
                 let field: String = seq[0].extract()?;
                 let min: Option<i64> = if seq[1].is_none() {

@@ -24,7 +24,24 @@ class MrlIndex:
 
         Fits mandatory orthogonal SVD rotation (`rotation.f32`) with auto-rank
         `stage2_dims`, encodes `PaxBlock64` v2 + `Int8` `ParallelPread` Stage-2,
-        and optionally compresses `texts` with per-passage FSST.
+        and optionally compresses `texts` with per-passage FSST and indexes `metadata`.
+        """
+        ...
+
+    @classmethod
+    def build_from_files(
+        cls,
+        path: str,
+        vectors_path: str,
+        dims: int,
+        dtype: str = "f32",
+        texts_path: str | None = None,
+        texts_format: str = "auto",
+        nlist: int | None = None,
+        sample_size: int = 250_000,
+    ) -> MrlIndex:
+        """Zero-OOM streaming index builder from raw binary embeddings (`f32`/`f16`)
+        and an optional line-delimited text file (`tsv`, `jsonl`, or `txt`).
         """
         ...
 
@@ -42,6 +59,14 @@ class MrlIndex:
         metadata: Sequence[Mapping[str, str | int | bool]] | None = None,
     ) -> list[int]:
         """Live-append a 2D (M, D) float32/float16 batch into the WAL delta buffer."""
+        ...
+
+    def delete(self, id: int) -> bool:
+        """Soft-delete a vector by corpus ID (durable via WAL tombstone)."""
+        ...
+
+    def compact(self) -> dict[str, Any]:
+        """Compact buffered delta rows into the main IVF slab + Stage-2 store."""
         ...
 
     def search(
@@ -63,6 +88,20 @@ class MrlIndex:
 
         Returns `(ids, scores)` or `(ids, scores, texts)` when passages were stored.
         """
+        ...
+
+    def explain_search(
+        self,
+        query: npt.NDArray[np.float32] | npt.NDArray[np.float16],
+        k: int = 10,
+        nprobe: int = 64,
+        shortlist: int = 1024,
+        time_lo: int | None = None,
+        time_hi: int | None = None,
+        source_mask: int | None = None,
+        ground_truth: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Run a diagnostic 1D search exposing per-stage microsecond timings and recall ceilings."""
         ...
 
     def len(self) -> int:

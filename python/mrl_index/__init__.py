@@ -3,4 +3,4 @@
 from ._mrl_index import MrlIndex
 
 __all__ = ["MrlIndex"]
-__version__ = "0.3.5"
+__version__ = "0.5.0"
