@@ -121,11 +121,14 @@ impl OrthogonalRotation {
         if rows == 0 || cols == 0 {
             return Err(format!("rotation dims must be > 0, got {rows}x{cols}"));
         }
-        if data.len() != rows * cols {
+        let Some(expected) = rows.checked_mul(cols) else {
+            return Err(format!("rotation dims overflow: {rows}x{cols}"));
+        };
+        if data.len() != expected {
             return Err(format!(
                 "rotation buffer len {} != rows*cols ({rows}*{cols}={})",
                 data.len(),
-                rows * cols
+                expected
             ));
         }
         let rec = recommended_stage2_dims.clamp(64.min(rows), rows);
@@ -141,7 +144,11 @@ impl OrthogonalRotation {
     /// Construct an exact `dims × dims` identity bypass (ablation-only: `feature = "ablation"`).
     #[cfg(feature = "ablation")]
     pub fn identity(dims: usize) -> Self {
-        let mut data = vec![0.0f32; dims * dims];
+        let mut data = vec![
+            0.0f32;
+            dims.checked_mul(dims)
+                .expect("identity rotation dims overflow")
+        ];
         for i in 0..dims {
             data[i * dims + i] = 1.0;
         }
@@ -164,11 +171,11 @@ impl OrthogonalRotation {
         if n_rows == 0 {
             return Err("fit_svd_from_sample: n_rows must be > 0".into());
         }
-        if sample.len() != n_rows * dims {
+        if Some(sample.len()) != n_rows.checked_mul(dims) || dims.checked_mul(dims).is_none() {
             return Err(format!(
-                "fit_svd_from_sample: sample len {} != n_rows*dims ({n_rows}*{dims}={})",
+                "fit_svd_from_sample: sample len {} != n_rows*dims ({n_rows}*{dims}={}) or covariance size overflow",
                 sample.len(),
-                n_rows * dims
+                n_rows.wrapping_mul(dims)
             ));
         }
 
@@ -209,6 +216,12 @@ impl OrthogonalRotation {
                         }
                     }
                     // local_cov[dims × dims] = centered^T[dims × m] · centered[m × dims]
+                    // SAFETY: `centered` contains `m * dims` initialized `f32` values and
+                    // `local_cov` contains `dims * dims`; the chunk length is a multiple of
+                    // `dims`. The strides read `centered` transposed and untransposed, and write
+                    // a contiguous row-major output. `local_cov` is a separate allocation owned
+                    // by this worker, and `dims` fits in `isize` because the allocated matrices
+                    // cannot exceed `isize::MAX` bytes.
                     unsafe {
                         matrixmultiply::sgemm(
                             dims,
@@ -632,8 +645,11 @@ impl OrthogonalRotation {
         assert_eq!(out.len(), self.rows, "rotate_query_into: out.len() != rows");
         #[cfg(target_arch = "aarch64")]
         {
-            // SAFETY: NEON is architecturally guaranteed on all aarch64 targets,
-            // and slice bounds are checked above.
+            // SAFETY: NEON is mandatory on aarch64. The assertions above ensure `q.len() ==
+            // self.cols` and `out.len() == self.rows`, and every `OrthogonalRotation` stores
+            // `self.rows * self.cols` initialized matrix values. The kernel reads only complete
+            // groups of four rows, using aligned-or-unaligned four-lane NEON loads and scalar
+            // tail reads within each row.
             unsafe {
                 self.rotate_query_into_neon(q, out);
             }
@@ -641,7 +657,11 @@ impl OrthogonalRotation {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                // SAFETY: runtime-detected AVX2 + FMA; slice bounds checked above.
+                // SAFETY: The branch confirmed AVX2 and FMA support. The assertions above ensure
+                // `q.len() == self.cols` and `out.len() == self.rows`, and every
+                // `OrthogonalRotation` stores `self.rows * self.cols` initialized matrix values.
+                // The kernel reads only complete groups of four rows, using unaligned eight-lane
+                // loads and scalar tail reads within each row.
                 unsafe {
                     self.rotate_query_into_avx2(q, out);
                 }
@@ -852,13 +872,13 @@ impl OrthogonalRotation {
     /// Batched ingest projection into a caller-provided buffer (`out.len() == n_rows * self.rows`).
     pub fn rotate_batch_into(&self, x: &[f32], n_rows: usize, out: &mut [f32]) {
         assert_eq!(
-            x.len(),
-            n_rows * self.cols,
+            Some(x.len()),
+            n_rows.checked_mul(self.cols),
             "rotate_batch: x.len() != n_rows * cols"
         );
         assert_eq!(
-            out.len(),
-            n_rows * self.rows,
+            Some(out.len()),
+            n_rows.checked_mul(self.rows),
             "rotate_batch_into: out.len() != n_rows * rows"
         );
         if n_rows == 0 {
@@ -877,6 +897,14 @@ impl OrthogonalRotation {
                 let x_chunk = &x[start_row * cols..(start_row + m) * cols];
                 // Y[m × rows] = X[m × cols] · Q^T[cols × rows]
                 // Q is stored row-major [rows × cols], so Q^T has row stride = 1, col stride = cols.
+                // SAFETY: The assertions above establish the shapes of `x` and `out`, and
+                // `self.data` holds `rows * cols` initialized values. Each `x_chunk` is `m *
+                // cols` and each `out_chunk` is `m * rows`; the strides describe row-major `x`
+                // and output and transposed `Q`. Rayon gives each worker a disjoint output
+                // chunk, while `q_ptr` retains the provenance of `self.data`, which remains
+                // borrowed and unchanged until the parallel iteration completes. All dimensions
+                // fit in `isize` because the corresponding allocations are bounded by
+                // `isize::MAX` bytes.
                 unsafe {
                     matrixmultiply::sgemm(
                         m,

@@ -116,6 +116,20 @@ cargo build --release --features cli
 
 ---
 
+## Supported Platforms and Rust Version
+
+Building `mrl-index` requires **Rust 1.89 or later**. This minimum is required by the runtime-dispatched AVX-512 kernels; the crate also uses APIs such as `is_multiple_of` and `as_chunks`, which were stabilized in earlier releases.
+
+| Platform | CI coverage | Details |
+| :--- | :--- | :--- |
+| Linux (x86_64) | Release tests, Clippy, and MSRV checks | Default `ParallelPread` I/O, with optional `io_uring` and page-cache eviction. |
+| macOS (ARM64) | Release tests on pull requests and `main` | Unix positional reads and NEON kernels. |
+| Windows (x86_64) | Compile checks on MSVC | Positional reads use Windows `seek_read`. Windows support is experimental. |
+
+On non-Linux platforms, `Stage2IoMode::IoUring` falls back to `ParallelPread`. On Windows, memory-mapping advice is skipped, and the Stage-2 `drop_page_cache` methods return an `Unsupported` error.
+
+---
+
 ## Verified Benchmarks
 
 All results below report canonical `k-recall@k`, clean-process **Query RAM** and **Build RAM**, and keep Linux x86_64 (`1T`/`4T`) and Apple Silicon (`12T`) runs strictly separated.
@@ -196,6 +210,7 @@ Every index is a self-contained directory—copying or downloading the directory
 | `ivf.bin` *(or legacy `ivf.json`)* | Binary IVF / `o-means` centroids, `cluster_ranges`, `row_perm`, and monotonic `next_id` |
 | `stage2.bin` | Auto-rank `Int8` Stage-2 codes (`v2`: `516 B/vec` @ 512-d; opt-in `v3`: 4 KiB page-aligned `512 B/vec`) |
 | `metadata.bin` *(optional)* | Physical-slot-aligned Roaring-bitmap metadata index + opt-in sorted numeric range columns |
+| `index_commit.json` *(transient)* | Recovery journal present only during a multi-file commit or after an interrupted commit |
 | `delta/delta.wal` | CRC32-framed append-only WAL for live inserts and tombstones (`wal_sync_all` opt-in or `sync_delta()`) |
 | `passages/` | Optional native `FSST`-compressed UTF-8 passages (`passages.bin`, `.idx`, `fsst.table`, `manifest.json`) |
 
@@ -218,5 +233,6 @@ Every index is a self-contained directory—copying or downloading the directory
 | [`docs/ON_DISK_FORMAT.md`](docs/ON_DISK_FORMAT.md) | Byte-level on-disk layout & crash-recovery spec |
 | [`docs/PRIMITIVES_AND_COMPOSITION.md`](docs/PRIMITIVES_AND_COMPOSITION.md) | Scan stages & pipeline composition |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Development workflow & verification gates |
+| [`SECURITY.md`](SECURITY.md) | Private vulnerability reporting |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history |
 | [`benchmarks/SKILL.md`](benchmarks/SKILL.md) | Canonical benchmarking playbook & metric definitions |

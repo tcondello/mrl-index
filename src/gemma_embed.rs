@@ -68,6 +68,9 @@ extern "C" {
 #[inline]
 fn ensure_blas_single_threaded() {
     static INIT: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `BLASSetThreading` is the Accelerate function for selecting BLAS threading; 1 is
+    // the valid `BLAS_THREADING_SINGLE_THREADED` option. It takes no pointers, and `Once`
+    // ensures this initialization runs only once.
     INIT.call_once(|| unsafe {
         // BLAS_THREADING_SINGLE_THREADED = 1: prevents Accelerate's internal GCD pool
         // from contending with Rayon's worker threads while keeping hardware AMX active.
@@ -82,12 +85,20 @@ fn ensure_blas_single_threaded() {
 /// `cblas_sgemm`, parallelized across `rayon` row chunks when `m >= 128`.
 #[inline]
 pub fn gemm_nt_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
-    debug_assert_eq!(a.len(), m * k);
-    debug_assert_eq!(b.len(), n * k);
-    debug_assert_eq!(c.len(), m * n);
     if m == 0 || n == 0 || k == 0 {
         return;
     }
+    assert!(
+        m.checked_mul(k) == Some(a.len())
+            && n.checked_mul(k) == Some(b.len())
+            && m.checked_mul(n) == Some(c.len()),
+        "gemm_nt_f32: matrix dimensions do not match buffer lengths"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        [m, n, k].iter().all(|&dim| i32::try_from(dim).is_ok()),
+        "gemm_nt_f32: matrix dimensions exceed CBLAS limits"
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -99,6 +110,12 @@ pub fn gemm_nt_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: u
                 .zip(c.par_chunks_mut(chunk_m * n))
                 .for_each(|(a_sub, c_sub)| {
                     let sub_m = a_sub.len() / k;
+                    // SAFETY: The assertions at entry ensure that `a`, `b`, and `c` have the
+                    // required lengths, and the macOS dimension checks ensure all dimensions fit
+                    // in `i32`. Each parallel chunk contains `sub_m` complete rows, and the
+                    // output chunks are disjoint and cannot alias the input borrows. The
+                    // constants select row-major `A * B^T` with leading dimensions `k`, `k`, and
+                    // `n`.
                     unsafe {
                         cblas_sgemm(
                             101,
@@ -119,6 +136,11 @@ pub fn gemm_nt_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: u
                     }
                 });
         } else {
+            // SAFETY: The assertions at entry ensure that `a`, `b`, and `c` contain `m * k`, `n
+            // * k`, and `m * n` initialized elements, and the macOS dimension checks ensure all
+            // dimensions fit in `i32`. The constants select row-major `A * B^T` with leading
+            // dimensions `k`, `k`, and `n`, and the exclusive output borrow cannot alias either
+            // input.
             unsafe {
                 // CblasRowMajor = 101, CblasNoTrans = 111, CblasTrans = 112
                 cblas_sgemm(
@@ -143,6 +165,10 @@ pub fn gemm_nt_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: u
 
     #[cfg(not(target_os = "macos"))]
     {
+        // SAFETY: The assertions at entry ensure that `a`, `b`, and `c` contain `m * k`, `n *
+        // k`, and `m * n` initialized elements. The strides describe row-major `a` and `c` and
+        // transposed row-major `b`. The exclusive output borrow cannot alias either input, and
+        // the dimensions fit in `isize` because each slice is bounded by `isize::MAX` bytes.
         unsafe {
             matrixmultiply::sgemm(
                 m,
@@ -186,7 +212,37 @@ pub fn gemm_strided_f32(
         return;
     }
 
+    let fits = |len: usize, rows: usize, cols: usize, stride: usize| {
+        (rows - 1)
+            .checked_mul(stride)
+            .and_then(|offset| offset.checked_add(cols))
+            .is_some_and(|required| required <= len)
+            && isize::try_from(stride).is_ok()
+    };
+    let (b_rows, b_cols) = if trans_b { (n, k) } else { (k, n) };
+    assert!(
+        fits(a.len(), m, k, lda)
+            && fits(b.len(), b_rows, b_cols, ldb)
+            && fits(c.len(), m, n, ldc)
+            && (m == 1 || ldc >= n),
+        "gemm_strided_f32: invalid matrix dimensions or strides"
+    );
     #[cfg(target_os = "macos")]
+    assert!(
+        [m, n, k, lda, ldb, ldc]
+            .iter()
+            .all(|&dim| i32::try_from(dim).is_ok())
+            && lda >= k
+            && ldb >= b_cols
+            && ldc >= n,
+        "gemm_strided_f32: invalid CBLAS dimensions or leading dimensions"
+    );
+
+    #[cfg(target_os = "macos")]
+    // SAFETY: The assertions above ensure that every strided input and output element lies
+    // within its slice, that output rows do not overlap, and that all dimensions and strides fit
+    // in `i32`. The exclusive output borrow cannot alias either input, and the call completes
+    // before any of the slices are released.
     unsafe {
         ensure_blas_single_threaded();
         let tb = if trans_b { 112 } else { 111 };
@@ -215,6 +271,10 @@ pub fn gemm_strided_f32(
         } else {
             (ldb as isize, 1isize)
         };
+        // SAFETY: The assertions above ensure that every strided input and output element lies
+        // within its slice and that output rows do not overlap because `ldc >= n`. The strides
+        // select either row-major or transposed `b`, all strides fit in `isize`, and the
+        // exclusive output borrow cannot alias either input.
         unsafe {
             matrixmultiply::sgemm(
                 m,
@@ -255,6 +315,10 @@ fn gelu_tanh_chunk(gate: &mut [f32], up: &[f32]) {
                 arg[i] = SQRT_2_OVER_PI * (x + 0.044715 * x * x * x);
             }
             let n_i32 = len as i32;
+            // SAFETY: `len` is between 1 and 2048, so it fits in `i32`. `arg` and `th` are
+            // separate initialized arrays of 2048 `f32` values, and `n_i32` remains valid for
+            // this synchronous call, which reads `len` elements from `arg` and writes `len`
+            // elements to `th`.
             unsafe {
                 vvtanhf(th.as_mut_ptr(), arg.as_ptr(), &n_i32);
             }
@@ -835,6 +899,10 @@ impl Gemma2Embedder {
         path: impl AsRef<Path>,
     ) -> Result<Self, String> {
         let file = std::fs::File::open(path.as_ref()).map_err(|e| format!("open: {e}"))?;
+        // SAFETY: The SafeTensors file is mapped read-only and used only during
+        // `from_safetensors_bytes`, which copies the tensor data into the embedder before the
+        // mapping is dropped. The file must remain unmodified and untruncated by other writers
+        // during this load.
         let mmap = unsafe { memmap2::Mmap::map(&file).map_err(|e| format!("mmap: {e}"))? };
         Self::from_safetensors_bytes(cfg, &mmap)
     }

@@ -1,4 +1,5 @@
 //! Tests for Issue #55: binary `ivf.bin` sidecar (`IVF1`) + `MAP_PRIVATE` mmap `blocks.bin`.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::fs;
 

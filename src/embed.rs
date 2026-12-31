@@ -128,7 +128,9 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 pub fn dot_768(a: &[f32; 768], b: &[f32; 768]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on aarch64.
+        // SAFETY: NEON is mandatory on aarch64. Both arrays contain exactly 768 initialized
+        // `f32` values, and each iteration reads indices `i..i+16` with `i` a multiple of 16
+        // below 768. The NEON loads support unaligned access.
         unsafe {
             use std::arch::aarch64::*;
             let mut acc0 = vdupq_n_f32(0.0);
@@ -207,7 +209,10 @@ pub fn dot_f16_768(q: &[f32; 768], v: &[half::f16; 768]) -> f32 {
 pub fn dot_i8_768(q: &[f32; 768], codes: &[i8; 768], scale: f32) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on aarch64.
+        // SAFETY: NEON is mandatory on aarch64. Both `q` and `codes` contain exactly 768
+        // initialized elements. Each iteration reads 16 bytes from `codes` and four groups of
+        // four `f32` values from `q`, staying within `i..i+16` for `i < 768`; the NEON loads
+        // support unaligned access.
         unsafe {
             use std::arch::aarch64::*;
             let mut acc0 = vdupq_n_f32(0.0);

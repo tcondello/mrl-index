@@ -52,6 +52,13 @@ fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
 pub enum DeltaError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// A vector, batch, or stored structure has incompatible dimensions.
+    #[error("delta: {0}")]
+    DimensionMismatch(String),
+    /// Persisted index data is corrupt or inconsistent.
+    #[error("delta: {0}")]
+    CorruptData(String),
+    /// Other errors retained for compatibility.
     #[error("delta: {0}")]
     Msg(String),
 }
@@ -143,24 +150,26 @@ impl DeltaBuffer {
         let mut raw = Vec::new();
         File::open(&wal_path)?.read_to_end(&mut raw)?;
         if raw.len() < WAL_HEADER_BYTES {
-            return Err(DeltaError::Msg(format!(
+            return Err(DeltaError::CorruptData(format!(
                 "truncated delta.wal header: {} bytes < expected {WAL_HEADER_BYTES}",
                 raw.len()
             )));
         }
         let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
         if magic != WAL_MAGIC {
-            return Err(DeltaError::Msg(format!("bad delta.wal magic {magic:#x}")));
+            return Err(DeltaError::CorruptData(format!(
+                "bad delta.wal magic {magic:#x}"
+            )));
         }
         let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
         if version != WAL_VERSION {
-            return Err(DeltaError::Msg(format!(
+            return Err(DeltaError::CorruptData(format!(
                 "unsupported delta.wal version {version}"
             )));
         }
         let file_dims = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
         if file_dims != dims {
-            return Err(DeltaError::Msg(format!(
+            return Err(DeltaError::DimensionMismatch(format!(
                 "delta.wal dims {file_dims} != expected {dims}"
             )));
         }
@@ -387,7 +396,7 @@ impl DeltaBuffer {
         source: u32,
     ) -> Result<(), DeltaError> {
         if emb.len() != self.dims {
-            return Err(DeltaError::Msg(format!(
+            return Err(DeltaError::DimensionMismatch(format!(
                 "emb len {} != dims {}",
                 emb.len(),
                 self.dims

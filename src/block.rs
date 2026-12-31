@@ -157,7 +157,12 @@ pub struct PaxBlock64 {
 
 const _: () = assert!(std::mem::size_of::<PaxBlock64>() == BLOCK_BYTES);
 
+// SAFETY: All fields of `PaxBlock64` are `Zeroable` integer-based structs, and the all-zero bit
+// pattern is valid for every field.
 unsafe impl Zeroable for PaxBlock64 {}
+// SAFETY: `PaxBlock64` is `repr(C)` and consists only of `Pod` fields without interior
+// mutability. Its fields occupy 64 + 64*7 + 4*512 + 1024 = 4096 contiguous bytes, equal to the
+// asserted size, so there is no padding; every bit pattern is valid.
 unsafe impl Pod for PaxBlock64 {}
 
 impl Default for PaxBlock64 {

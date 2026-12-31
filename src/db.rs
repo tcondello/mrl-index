@@ -35,6 +35,31 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("embedder: {0}")]
     Embedder(String),
+    /// The caller supplied an invalid argument.
+    #[error("db: {0}")]
+    InvalidInput(String),
+    /// The engine configuration is invalid.
+    #[error("db: {0}")]
+    InvalidConfig(String),
+    /// A vector, batch, or stored structure has incompatible dimensions.
+    #[error("db: {0}")]
+    DimensionMismatch(String),
+    /// Persisted index data is corrupt or inconsistent.
+    #[error("db: {0}")]
+    CorruptData(String),
+    /// Index configuration could not be serialized.
+    #[error("db: {0}")]
+    Serialization(String),
+    /// An index file could not be read or written.
+    #[error("db: {0}")]
+    Persistence(String),
+    /// Building an index failed.
+    #[error("db: {0}")]
+    Build(String),
+    /// A background compaction pass failed.
+    #[error("db: {0}")]
+    BackgroundCompaction(String),
+    /// Other errors retained for compatibility.
     #[error("db: {0}")]
     Msg(String),
 }
@@ -186,7 +211,7 @@ impl MrlDatabase {
     ) -> Result<Self, DbError> {
         let min_dims = MRL_PREFIX_DIMS + RABITQ_DIMS;
         if dims < min_dims {
-            return Err(DbError::Msg(format!(
+            return Err(DbError::InvalidInput(format!(
                 "embedding dims must be >= {min_dims}, got {dims}"
             )));
         }
@@ -210,19 +235,20 @@ impl MrlDatabase {
             passage_compression: PassageCompression::Fsst,
             ..EngineConfig::default()
         };
-        cfg.validate().map_err(DbError::Msg)?;
+        cfg.validate().map_err(DbError::InvalidConfig)?;
         let cfg_json = serde_json::to_string_pretty(&cfg)
-            .map_err(|e| DbError::Msg(format!("serialize config.json: {e}")))?;
+            .map_err(|e| DbError::Serialization(format!("serialize config.json: {e}")))?;
         fs::write(dir.join("config.json"), cfg_json)?;
 
         let eden = EdenFit::default_prefix(cfg.eden_seed);
         eden.save_json(dir.join("eden_prefix.json"))
-            .map_err(|e| DbError::Msg(format!("save eden_prefix.json: {e}")))?;
+            .map_err(|e| DbError::Persistence(format!("save eden_prefix.json: {e}")))?;
         let mut eye = vec![0.0f32; dims * dims];
         for i in 0..dims {
             eye[i * dims + i] = 1.0;
         }
-        let rot = OrthogonalRotation::from_row_major(dims, dims, eye).map_err(DbError::Msg)?;
+        let rot =
+            OrthogonalRotation::from_row_major(dims, dims, eye).map_err(DbError::InvalidConfig)?;
         let live = LiveIvfIndex::create_bootstrap(dir, cfg, eden, rot)?;
 
         let passages = if with_texts {
@@ -272,7 +298,7 @@ impl MrlDatabase {
         let built = IndexBuilder::build_from_slice_with_metadata(
             dir, vectors, n, dims, texts, metadata, nlist,
         )
-        .map_err(DbError::Msg)?;
+        .map_err(DbError::Build)?;
         Ok(Self::from_built(built))
     }
 
@@ -286,7 +312,7 @@ impl MrlDatabase {
         opts: BuildFromFilesOpts<'_>,
     ) -> Result<Self, DbError> {
         let built = IndexBuilder::build_from_files(dir, vectors_path, dims, dtype, opts)
-            .map_err(DbError::Msg)?;
+            .map_err(DbError::Build)?;
         Ok(Self::from_built(built))
     }
 
@@ -301,14 +327,15 @@ impl MrlDatabase {
     /// strictly read-only without filesystem mutations).
     pub fn open_verified(dir: impl AsRef<Path>, verify_crcs: bool) -> Result<Self, DbError> {
         let dir = dir.as_ref();
-        let cfg_bytes = fs::read_to_string(dir.join("config.json"))
-            .map_err(|e| DbError::Msg(format!("read config.json in {}: {e}", dir.display())))?;
+        let cfg_bytes = fs::read_to_string(dir.join("config.json")).map_err(|e| {
+            DbError::Persistence(format!("read config.json in {}: {e}", dir.display()))
+        })?;
         let cfg: EngineConfig = serde_json::from_str(&cfg_bytes)
-            .map_err(|e| DbError::Msg(format!("parse config.json: {e}")))?;
+            .map_err(|e| DbError::CorruptData(format!("parse config.json: {e}")))?;
         cfg.validate()
-            .map_err(|e| DbError::Msg(format!("invalid config.json: {e}")))?;
+            .map_err(|e| DbError::InvalidConfig(format!("invalid config.json: {e}")))?;
         let eden = EdenFit::load_json(dir.join("eden_prefix.json"))
-            .map_err(|e| DbError::Msg(format!("load eden_prefix.json: {e}")))?;
+            .map_err(|e| DbError::CorruptData(format!("load eden_prefix.json: {e}")))?;
         let live = LiveIvfIndex::open_verified(dir, cfg, eden, verify_crcs)?;
         let pdir = dir.join("passages");
         let passages = if pdir.join("passages.idx").is_file() {
@@ -465,7 +492,7 @@ impl MrlDatabase {
     ) -> Result<Vec<u64>, DbError> {
         let expected = self.dims();
         if vectors.len() != n * expected {
-            return Err(DbError::Msg(format!(
+            return Err(DbError::DimensionMismatch(format!(
                 "vectors len ({}) != n*dims ({n}*{expected}={})",
                 vectors.len(),
                 n * expected
@@ -475,20 +502,20 @@ impl MrlDatabase {
             match texts {
                 Some(ts) if ts.len() == n => {}
                 Some(ts) => {
-                    return Err(DbError::Msg(format!(
+                    return Err(DbError::InvalidInput(format!(
                         "texts length ({}) must match vectors rows ({n})",
                         ts.len()
                     )));
                 }
                 None => {
-                    return Err(DbError::Msg(
+                    return Err(DbError::InvalidInput(
                         "index was built with texts; `texts` must be provided to add_batch()"
                             .into(),
                     ));
                 }
             }
         } else if texts.is_some() {
-            return Err(DbError::Msg(
+            return Err(DbError::InvalidInput(
                 "index was built without texts; cannot attach texts in add_batch()".into(),
             ));
         }
@@ -563,7 +590,7 @@ impl MrlDatabase {
     pub fn search(&self, query: &[f32], opts: SearchOpts) -> Result<SearchResult, DbError> {
         let expected = self.dims();
         if query.len() != expected {
-            return Err(DbError::Msg(format!(
+            return Err(DbError::DimensionMismatch(format!(
                 "query dim ({}) != index dims ({expected})",
                 query.len()
             )));
@@ -633,7 +660,7 @@ impl MrlDatabase {
     ) -> Result<QueryDiagnostics, DbError> {
         let expected = self.dims();
         if query.len() != expected {
-            return Err(DbError::Msg(format!(
+            return Err(DbError::DimensionMismatch(format!(
                 "query dim ({}) != index dims ({expected})",
                 query.len()
             )));
@@ -743,7 +770,7 @@ impl ConcurrentMrlDatabase {
                             if live.ivf.nlist == 0 && !live.delta.is_empty() {
                                 (true, None)
                             } else {
-                                (false, live.snapshot_for_shadow_compaction())
+                                (false, live.snapshot_for_background_compaction())
                             }
                         };
                         if needs_bootstrap {
@@ -1002,7 +1029,9 @@ impl ConcurrentMrlDatabase {
             cvar.wait(&mut st);
         }
         if let Some(err) = &st.last_error {
-            return Err(DbError::Msg(format!("background compaction failed: {err}")));
+            return Err(DbError::BackgroundCompaction(format!(
+                "background compaction failed: {err}"
+            )));
         }
         Ok(st.compactions_completed)
     }

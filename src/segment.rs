@@ -114,10 +114,14 @@ impl SegmentReader {
 
         match residency {
             SlabResidency::RamLocked | SlabResidency::MmapWillneed => {
+                // SAFETY: The segment file is opened read-only and mapped read-only. This reader
+                // never modifies the file; the mapping remains valid only while the underlying
+                // file is neither modified nor truncated by other writers, which is the
+                // immutability assumption for published segment files.
                 let mmap = unsafe { MmapOptions::new().map(&file)? };
-                #[cfg(unix)]
                 {
                     // Advise willneed when residency asks or when explicitly prefaulting.
+                    #[cfg(unix)]
                     if matches!(residency, SlabResidency::MmapWillneed) || prefault_pax {
                         let _ = mmap.advise(memmap2::Advice::WillNeed);
                     }
@@ -131,10 +135,6 @@ impl SegmentReader {
                         }
                         std::hint::black_box(acc);
                     }
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = prefault_pax;
                 }
                 if matches!(residency, SlabResidency::RamLocked) {
                     // Materialise into process heap (mlock alternative without privileges).

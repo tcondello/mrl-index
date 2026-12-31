@@ -1,4 +1,5 @@
 //! CLI for mrl-index: init, ingest, query, demo, bench (backed by `MrlDatabase`).
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1024,17 +1024,7 @@ impl PassageStore {
             return Err(PassageError::CorruptIndex(offset));
         }
         let mut buf = vec![0u8; len];
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.data.read_exact_at(&mut buf, offset)?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut file = &self.data;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut buf)?;
-        }
+        crate::file_io::FileExt::read_exact_at(&self.data, &mut buf, offset)?;
         Ok(buf)
     }
 
@@ -1054,17 +1044,7 @@ impl PassageStore {
                 return Ok(());
             }
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.data.read_exact_at(buf, offset)?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut file = &self.data;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(buf)?;
-        }
+        crate::file_io::FileExt::read_exact_at(&self.data, buf, offset)?;
         Ok(())
     }
 
@@ -1083,9 +1063,8 @@ impl PassageStore {
         if let Some(fsst) = &self.fsst {
             // Per-passage FSST: file_offset → [comp_len:u32][fsst…]; text_len = unc len.
             // Speculative single stack pread (coalesces 2 syscalls into 1 for <= 2044 B payloads).
-            #[cfg(unix)]
             if entry.file_offset < self.flushed_offset {
-                use std::os::unix::fs::FileExt;
+                use crate::file_io::FileExt;
                 let mut stack = [0u8; 2048];
                 let n = self.data.read_at(&mut stack, entry.file_offset)?;
                 if n >= 4 {

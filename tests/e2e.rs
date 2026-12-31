@@ -1,4 +1,5 @@
 #![allow(deprecated)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use mrl_index::block::source;
 use mrl_index::config::{EngineConfig, StrataDepth};

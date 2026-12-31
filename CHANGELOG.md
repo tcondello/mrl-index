@@ -2,6 +2,22 @@
 
 All notable changes to `mrl-index` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Recoverable multi-file commits for `blocks.bin`, `ivf.bin`, and `metadata.bin`.
+- `mrl_index::prelude`, read-only `LiveIvfIndex` accessors, and structured error variants.
+- Parser mutation and property tests, plus coverage-guided fuzz targets in `fuzz/`.
+- Minimum supported Rust version 1.89, Windows file I/O fallbacks, macOS pull-request tests, dependency auditing, and a security reporting policy.
+
+### Changed
+- Compaction copies each block once and maps the saved slab afterward.
+- Background compaction prepares and writes the compacted slab before taking the write lock.
+- Large core modules are divided into submodules, and unsafe blocks require safety comments.
+
+### Fixed
+- Metadata loading rejects counts and lengths that exceed the available file data.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
